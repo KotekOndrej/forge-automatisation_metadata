@@ -52,14 +52,35 @@ class SCD2Uploader(UploadMode):
         pivot = F.lit(self.start_date_func()).cast("timestamp")
         spark = SparkSession.getActiveSession()
 
-        if not DeltaTable.isDeltaTable(spark, self.sink_path):  # create table if none exists
-            dataframe \
+        # Try to check if table exists using DeltaTable (for path-based checks)
+        # For Lakehouse tables, we'll use saveAsTable instead
+        try:
+            is_delta_table = DeltaTable.isDeltaTable(spark, self.sink_path)
+        except Exception:
+            # If path check fails (e.g., Lakehouse table), try checking as table
+            try:
+                spark.table(self.sink_path)
+                is_delta_table = True
+            except Exception:
+                is_delta_table = False
+        
+        if not is_delta_table:  # create table if none exists
+            write_opts = self._get_write_options()
+            writer = dataframe \
                 .withColumn(self.start_date_col_name, pivot)\
                 .withColumn(self.end_date_col_name, self.end_date)\
-                .write.mode("overwrite").format("delta").save(self.sink_path)
+                .write.mode("overwrite").format("delta")
+            for key, value in write_opts.items():
+                writer = writer.option(key, value)
+            writer.saveAsTable(self.sink_path)
             return
 
-        saved_table = DeltaTable.forPath(spark, self.sink_path)
+        # Try to get DeltaTable from path first, fallback to table name
+        try:
+            saved_table = DeltaTable.forPath(spark, self.sink_path)
+        except Exception:
+            # If path-based DeltaTable fails, try table-based
+            saved_table = DeltaTable.forName(spark, self.sink_path)
 
         id_column = self.merge_id
 
@@ -173,8 +194,80 @@ class IncrementUploader(UploadMode):
         return "increment"
 
     def upload(self, dataframe: DataFrame):
-
-        dataframe.write.mode("append").format('delta').save(self.sink_path)
+        spark = SparkSession.getActiveSession()
+        
+        # Detect OneLake paths (Microsoft Fabric)
+        is_onelake = "onelake.dfs.fabric.microsoft.com" in self.sink_path.lower() or "abfss://" in self.sink_path.lower()
+        
+        # For OneLake, Delta table existence checks often fail, so we need special handling
+        if is_onelake:
+            # For OneLake, try append first, but if it fails, use overwrite
+            # This handles both new and existing tables without requiring delta log checks
+            write_opts = self._get_write_options()
+            try:
+                writer = dataframe.write.mode("append").format('delta')
+                for key, value in write_opts.items():
+                    writer = writer.option(key, value)
+                writer.saveAsTable(self.sink_path)
+                print("Successfully appended to existing Delta table")
+            except Exception as append_error:
+                # Append failed - likely table doesn't exist or delta log issue
+                # Use overwrite to create/replace the table
+                error_msg = str(append_error)
+                if "Bad Request" in error_msg or "_delta_log" in error_msg or "400" in error_msg or "Table or view not found" in error_msg:
+                    print(f"Warning: Append failed (likely new table or OneLake issue): {error_msg[:200]}")
+                    print("Creating table using overwrite mode...")
+                    try:
+                        writer = dataframe.write.mode("overwrite").option("overwriteSchema", "true").format('delta')
+                        for key, value in write_opts.items():
+                            writer = writer.option(key, value)
+                        writer.saveAsTable(self.sink_path)
+                        print("Successfully created table using overwrite mode")
+                    except Exception as overwrite_error:
+                        # If overwrite also fails, it might be a permissions or path issue
+                        overwrite_error_msg = str(overwrite_error)
+                        print(f"Error: Both append and overwrite failed.")
+                        print(f"Append error: {error_msg[:200]}")
+                        print(f"Overwrite error: {overwrite_error_msg[:200]}")
+                        print(f"Table: {self.sink_path}")
+                        print("This might indicate a permissions issue, invalid table name, or OneLake configuration problem.")
+                        raise
+                else:
+                    # Re-raise if it's a different error (not delta log related)
+                    raise
+        else:
+            # For non-OneLake paths, use standard Delta Lake behavior
+            try:
+                # Check if Delta table exists
+                try:
+                    is_delta_table = DeltaTable.isDeltaTable(spark, self.sink_path)
+                except Exception:
+                    # If check fails, assume table doesn't exist
+                    is_delta_table = False
+                
+                write_opts = self._get_write_options()
+                if is_delta_table:
+                    # Table exists, append
+                    writer = dataframe.write.mode("append").format('delta')
+                    for key, value in write_opts.items():
+                        writer = writer.option(key, value)
+                    writer.saveAsTable(self.sink_path)
+                else:
+                    # Table doesn't exist, create it
+                    writer = dataframe.write.mode("overwrite").format('delta')
+                    for key, value in write_opts.items():
+                        writer = writer.option(key, value)
+                    writer.saveAsTable(self.sink_path)
+            except Exception as e:
+                # If save fails, try overwrite as fallback
+                error_msg = str(e)
+                print(f"Warning: Save operation failed: {error_msg[:200]}")
+                print("Retrying with overwrite mode...")
+                write_opts = self._get_write_options()
+                writer = dataframe.write.mode("overwrite").option("overwriteSchema", "true").format('delta')
+                for key, value in write_opts.items():
+                    writer = writer.option(key, value)
+                writer.saveAsTable(self.sink_path)
 
     def upload_streaming(self, dataframe: DataFrame):
         dataframe.writeStream.format("delta").outputMode("append")\
@@ -187,9 +280,11 @@ class FullUploader(UploadMode):
         return "full"
 
     def upload(self, dataframe: DataFrame):
-
-        dataframe.write.mode("overwrite").option("overwriteSchema", "True").format(
-            'delta').save(self.sink_path)
+        write_opts = self._get_write_options()
+        writer = dataframe.write.mode("overwrite").option("overwriteSchema", "True").format('delta')
+        for key, value in write_opts.items():
+            writer = writer.option(key, value)
+        writer.saveAsTable(self.sink_path)
 
     def upload_streaming(self, dataframe: DataFrame):
         dataframe.writeStream.format("delta").outputMode("complete")\
@@ -265,7 +360,11 @@ class StreamPartitionUploader(UploadMode):
 
             df_with_col = add_date_partition_columns(df, self.date_trunc)
 
-            df_with_col.write.partitionBy("year", "month", "date", "time").mode('append').save(self.sink_path)
+            write_opts = self._get_write_options()
+            writer = df_with_col.write.partitionBy("year", "month", "date", "time").mode('append').format('delta')
+            for key, value in write_opts.items():
+                writer = writer.option(key, value)
+            writer.saveAsTable(self.sink_path)
 
         spark = SparkSession.getActiveSession()
 
@@ -341,8 +440,12 @@ class BrandDatePartitionUploader(UploadMode):
         else:
             self.logger.info("Column 'brand' already exists in dataframe, not adding it")
 
-        df_with_partition_data.write.partitionBy("brand", "year", "month", "date", "time")\
-            .format('delta').mode(self.write_mode).save(self.sink_path)
+        write_opts = self._get_write_options()
+        writer = df_with_partition_data.write.partitionBy("brand", "year", "month", "date", "time")\
+            .format('delta').mode(self.write_mode)
+        for key, value in write_opts.items():
+            writer = writer.option(key, value)
+        writer.saveAsTable(self.sink_path)
 
     def upload_streaming(self, dataframe: DataFrame):
         raise NotImplementedError("BrandDatePartitionUploader not yet supported for streaming")
@@ -390,11 +493,15 @@ class PartitionRewriteUploader(UploadMode):
         if self.added_partition_col_name:  # add a new partition col
             dataframe = dataframe.withColumn(self.added_partition_col_name, F.lit(self.added_partition_col_value))
 
-        dataframe.write\
+        write_opts = self._get_write_options()
+        writer = dataframe.write\
             .mode('overwrite')\
             .option("partitionOverwriteMode", "dynamic")\
             .partitionBy(*self.partition_columns)\
-            .save(self.sink_path)
+            .format('delta')
+        for key, value in write_opts.items():
+            writer = writer.option(key, value)
+        writer.saveAsTable(self.sink_path)
 
 
 class UpsertUploader(UploadMode):
@@ -414,11 +521,19 @@ class UpsertUploader(UploadMode):
         """
         super().__init__(target_path, options)
 
-        # Get merge key columns from options
-        self.merge_keys = self._get_or_default('merge_keys')
-        if isinstance(self.merge_keys, str):
+        # Get merge key columns from pk_columns (from TableDefinitions) or fallback to merge_keys (from WriteOptions)
+        pk_columns = options.get('pk_columns')
+        merge_keys = options.get('merge_keys')
+        
+        # Prefer pk_columns from TableDefinitions, fallback to merge_keys from WriteOptions
+        merge_keys_str = pk_columns if pk_columns else merge_keys
+        
+        if merge_keys_str:
             # If it's a string, split by comma to get list of columns
-            self.merge_keys = [key.strip() for key in self.merge_keys.split(',')]
+            self.merge_keys = [key.strip() for key in merge_keys_str.split(',')]
+        else:
+            # Default to 'id' if neither is provided
+            self.merge_keys = ['id']
 
     def upload(self, dataframe: DataFrame):
         """Upsert data into existing table using configured merge key columns.
@@ -429,11 +544,31 @@ class UpsertUploader(UploadMode):
         """
         spark = SparkSession.getActiveSession()
 
-        if not DeltaTable.isDeltaTable(spark, self.sink_path):  # create table if none exists
-            dataframe.write.mode("overwrite").format("delta").save(self.sink_path)
+        # Try to check if table exists
+        try:
+            is_delta_table = DeltaTable.isDeltaTable(spark, self.sink_path)
+        except Exception:
+            # If path check fails, try checking as table
+            try:
+                spark.table(self.sink_path)
+                is_delta_table = True
+            except Exception:
+                is_delta_table = False
+        
+        if not is_delta_table:  # create table if none exists
+            write_opts = self._get_write_options()
+            writer = dataframe.write.mode("overwrite").format("delta")
+            for key, value in write_opts.items():
+                writer = writer.option(key, value)
+            writer.saveAsTable(self.sink_path)
             return
 
-        saved_table = DeltaTable.forPath(spark, self.sink_path)
+        # Try to get DeltaTable from path first, fallback to table name
+        try:
+            saved_table = DeltaTable.forPath(spark, self.sink_path)
+        except Exception:
+            # If path-based DeltaTable fails, try table-based
+            saved_table = DeltaTable.forName(spark, self.sink_path)
 
         # Create merge condition using all configured merge key columns
         merge_conditions = []
@@ -469,17 +604,20 @@ class UpsertUploader(UploadMode):
             "checkpointLocation", f"{self.sink_path}/_checkpoint").foreachBatch(upload_wrapper).start()
 
     @staticmethod
-    def create_option_dict(merge_keys: str = "id") -> Dict[str, Any]:
+    def create_option_dict(pk_columns: str = "id", merge_keys: str = "id") -> Dict[str, Any]:
         """Generate option dictionary with default values for UpsertUploader.
 
         Args:
-            merge_keys (str, optional): Comma-separated list of column names used for matching. 
-                                      Defaults to "id". Can be multiple columns like "id,valid_from".
+            pk_columns (str, optional): Comma-separated list of PK column names from TableDefinitions. 
+                                       Defaults to "id". Preferred over merge_keys.
+            merge_keys (str, optional): Comma-separated list of column names from WriteOptions (legacy).
+                                      Defaults to "id". Used as fallback if pk_columns not provided.
 
         Returns:
             Dict[str, Any]: Option dict
         """
         return {
+            'pk_columns': pk_columns,
             'merge_keys': merge_keys
         }
 

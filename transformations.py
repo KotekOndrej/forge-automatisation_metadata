@@ -26,20 +26,24 @@ class Transformer:
         Use as ```Transformer(args).transform_tables()```
     """
 
-    def __init__(self, config_jdbc_url: str, audit_jdbc_url: str, config_schema="R2B", audit_schema="dbo", timepath='', storage_prefix=''):
+    def __init__(self, config_jdbc_url: str, audit_jdbc_url: str, config_schema="R2B", audit_schema="dbo", timepath='', storage_prefix='', merge_schema_flag: bool = False):
         """Constuctor
 
         Args:
             config_jdbc_url (str): URL of Config warehouse where transformation metadata is stored.
             audit_jdbc_url (str): URL of Audit warehouse where logging information is stored.
             config_schema (str, optional): Name of schema in Config warehouse where metadata is stored. Defaults to "R2B".
-            audit_schema (str, optional): Name of schema in Audit warehouse where logging information is stored. Defaults to "dbo". 
+            audit_schema (str, optional): Name of schema in Audit warehouse where logging information is stored. Defaults to "dbo".
+            timepath (str, optional): Time path suffix for source paths. Defaults to ''.
+            storage_prefix (str, optional): Storage prefix for source paths. Defaults to ''.
+            merge_schema_flag (bool, optional): If True, enables schema merging when saving to target tables. Defaults to False.
 
           """
         self.config_jdbc_url = config_jdbc_url
         self.audit_jdbc_url = audit_jdbc_url
         self.config_schema = config_schema
         self.audit_schema = audit_schema
+        self.merge_schema_flag = merge_schema_flag
 
         spark = SparkSession.getActiveSession()
 
@@ -162,6 +166,15 @@ class Transformer:
             format_type = row['format_type']
             write_mode = row['write_mode']
             target_name = row['target_name'] or table_name
+            # Get PK columns from TableDefinitions (may be None if not set)
+            try:
+                pk_columns = row['pk_columns'] if row['pk_columns'] else None
+            except (KeyError, AttributeError):
+                pk_columns = None
+            
+            # Construct full table name with schema from short_name
+            # Format: schema_name.table_name
+            target_table_name = f"{source_short_name}.{target_name}" if source_short_name else target_name
 
             print(f"Processing table: {table_name} (ID: {table_id})")
             start_time = datetime.now()
@@ -172,12 +185,15 @@ class Transformer:
 
                 # TRANSFORM
                 transformed_df = self.transform(read_df, table_id)
+                
+                # Make all column names lowercase
+                transformed_df = self.lowercase_columns(transformed_df)
 
                 # VALIDATE
                 self.validate_df(transformed_df, table_id)
 
                 # UPLOAD
-                self.table_uploader.upload_df(transformed_df, target_name, write_mode, table_id, upload_options)
+                self.table_uploader.upload_df(transformed_df, target_table_name, write_mode, table_id, upload_options, pk_columns, self.merge_schema_flag)
                 
             except DataSourceEmptyException as e:
                 print(f"Warning: Source table {e.table_name} is empty, skipping table {table_name}")
@@ -196,7 +212,7 @@ class Transformer:
             if self.writes_logging:
                 self.write_logger.log_metrics(target_name, start_time, table_filters or {})
 
-        print("All table processing completed")
+        print("Processing completed")
         self.metrics.flush()  # send metrics
 
     def transform(self, df, table_id):
@@ -212,6 +228,19 @@ class Transformer:
         transform_operations = self.get_transform_ops(table_id)
         return TableTransformer(df, transform_operations).transform()
 
+    def lowercase_columns(self, dataframe: DataFrame) -> DataFrame:
+        """Convert all column names to lowercase.
+        
+        Args:
+            dataframe (DataFrame): Input dataframe
+            
+        Returns:
+            DataFrame: DataFrame with lowercase column names
+        """
+        # Select all columns with lowercase aliases
+        select_exprs = [F.col(col).alias(col.lower()) for col in dataframe.columns]
+        return dataframe.select(*select_exprs)
+    
     def validate_df(self, dataframe: DataFrame, table_id):
         self.validator.validate_table(dataframe, table_id)
 

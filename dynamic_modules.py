@@ -67,6 +67,17 @@ class DynamicModule(ABC):
             Any: value of key, or default value
         """
         return self.options.get(name, self._default_options_dict()[name])
+    
+    def _get_write_options(self) -> Dict[str, str]:
+        """Get write options including mergeSchema if enabled.
+        
+        Returns:
+            Dict[str, str]: Dictionary of write options
+        """
+        write_opts = {}
+        if self.options.get('mergeSchema') == 'true':
+            write_opts['mergeSchema'] = 'true'
+        return write_opts
 
 
 class FormatReader(DynamicModule):

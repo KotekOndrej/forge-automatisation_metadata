@@ -32,7 +32,7 @@ class TableUploader:
     def add_transformation_options(self, transformation_id: int, options: Dict[str, Any]) -> None:
         self.transformations_options[transformation_id] = options
 
-    def upload_df(self, dataframe: DataFrame, target_name: str, write_mode: str, table_id: int, run_options: Optional[Dict[str, Any]]) -> None:
+    def upload_df(self, dataframe: DataFrame, target_name: str, write_mode: str, table_id: int, run_options: Optional[Dict[str, Any]], pk_columns: Optional[str] = None, merge_schema_flag: bool = False) -> None:
         """Upload dataframe to given target.
         This method dynamically decides which `UploadMode` will be used based on `write_mode` argument.
         To register new UploadMode use `add_uploader` function.
@@ -58,6 +58,15 @@ class TableUploader:
             run_options = {}
 
         table_options = self.get_upload_options(table_id)
+        
+        # Add pk_columns to options if provided (for UpsertUploader)
+        if pk_columns:
+            table_options['pk_columns'] = pk_columns
+        
+        # Add merge_schema_flag to options if enabled
+        if merge_schema_flag:
+            table_options['mergeSchema'] = 'true'
+        
         for uploader in self.uploaders:
 
             if uploader.accepts(write_mode):
@@ -93,7 +102,7 @@ class TableUploader:
             url=self.jdbc_url, 
             table=f"{self.config_schema}.WriteOptions"
         )
-        
+
         return {row['option_name']: row['option_value'] 
                 for row in upload_options_df.filter(F.col("table_id") == table_id)
                 .select(["option_name", "option_value"]).collect()}

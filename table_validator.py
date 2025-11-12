@@ -2,6 +2,7 @@
 from typing import List, Type
 
 from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
 from pyspark.sql import SparkSession
 
 from bh_dataproc_tools.dynamic_modules import Validator
