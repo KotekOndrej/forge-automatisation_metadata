@@ -69,7 +69,6 @@ class SCD2Uploader(UploadMode):
             is_delta_table = False
         
         if not is_delta_table:  # create table if none exists
-            print("is not delta table")
             write_opts = self._get_write_options()
             writer = dataframe \
                 .withColumn(self.start_date_col_name, pivot)\
@@ -94,14 +93,11 @@ class SCD2Uploader(UploadMode):
         for key in self.merge_keys:
             merge_conditions.append(f"saved.{key} = {self.update_table_name}.{key}")
         merge_condition = " AND ".join(merge_conditions)
-
-        print(self.pk_columns)
         print(merge_condition)
 
         temp_df = dataframe.withColumn(self.end_date_col_name, self.end_date)
 
         # update the last value - update only when some value is actually different - there is something to update
-        print(f"Merge condition1: {merge_condition} AND saved.{self.end_date_col_name} {self.sql_end_date_equal}")
         (saved_table.alias('saved')
          .merge(
             temp_df.alias(self.update_table_name),
@@ -113,7 +109,6 @@ class SCD2Uploader(UploadMode):
         ).execute())
 
         # insert new value
-        print(f"Merge condition2: {merge_condition} AND {self.create_all_equal_condition(dataframe)}")
         (saved_table.alias('saved')
          .merge(
             dataframe.alias(self.update_table_name),
