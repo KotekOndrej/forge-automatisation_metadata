@@ -37,9 +37,15 @@ class SCD2Uploader(UploadMode):
         if self._get_or_default('end_date') is None:
             self.sql_end_date_equal = 'IS NULL'
         else:
-            self.sql_end_date_equal = f"= {self.update_table_name}.{self.end_date_col_name}"
+            # self.sql_end_date_equal = f"= {self.update_table_name}.{self.end_date_col_name}"
+            self.sql_end_date_equal = f"= '{self._get_or_default('end_date')}'"
 
         self.merge_id = self._get_or_default('merge_id')
+
+        self.pk_columns = options.get('pk_columns')
+        
+        self.merge_keys = [key.strip() for key in self.pk_columns.split(',')]
+
 
     def upload(self, dataframe: DataFrame):
         """Merge table to existing table using SCD2.
@@ -54,17 +60,16 @@ class SCD2Uploader(UploadMode):
 
         # Try to check if table exists using DeltaTable (for path-based checks)
         # For Lakehouse tables, we'll use saveAsTable instead
-        try:
-            is_delta_table = DeltaTable.isDeltaTable(spark, self.sink_path)
-        except Exception:
+        
             # If path check fails (e.g., Lakehouse table), try checking as table
-            try:
-                spark.table(self.sink_path)
-                is_delta_table = True
-            except Exception:
-                is_delta_table = False
+        try:
+            spark.table(self.sink_path)
+            is_delta_table = True
+        except Exception:
+            is_delta_table = False
         
         if not is_delta_table:  # create table if none exists
+            print("is not delta table")
             write_opts = self._get_write_options()
             writer = dataframe \
                 .withColumn(self.start_date_col_name, pivot)\
@@ -84,13 +89,23 @@ class SCD2Uploader(UploadMode):
 
         id_column = self.merge_id
 
+
+        merge_conditions = []
+        for key in self.merge_keys:
+            merge_conditions.append(f"saved.{key} = {self.update_table_name}.{key}")
+        merge_condition = " AND ".join(merge_conditions)
+
+        print(self.pk_columns)
+        print(merge_condition)
+
         temp_df = dataframe.withColumn(self.end_date_col_name, self.end_date)
 
         # update the last value - update only when some value is actually different - there is something to update
+        print(f"Merge condition1: {merge_condition} AND saved.{self.end_date_col_name} {self.sql_end_date_equal}")
         (saved_table.alias('saved')
          .merge(
             temp_df.alias(self.update_table_name),
-            f'saved.{id_column} = {self.update_table_name}.{id_column} AND saved.{self.end_date_col_name} {self.sql_end_date_equal}')
+            f'{merge_condition} AND saved.{self.end_date_col_name} {self.sql_end_date_equal}')
          .whenMatchedUpdate(set={
              self.end_date_col_name: pivot
          },
@@ -98,10 +113,11 @@ class SCD2Uploader(UploadMode):
         ).execute())
 
         # insert new value
+        print(f"Merge condition2: {merge_condition} AND {self.create_all_equal_condition(dataframe)}")
         (saved_table.alias('saved')
          .merge(
             dataframe.alias(self.update_table_name),
-            f'saved.{id_column} = {self.update_table_name}.{id_column} AND {self.create_all_equal_condition(dataframe)}')
+            f'{merge_condition} AND {self.create_all_equal_condition(dataframe)}')
          .whenNotMatchedInsert(
             values=self.__create_merge_insert_row(dataframe, pivot))
          .execute())
@@ -156,7 +172,7 @@ class SCD2Uploader(UploadMode):
 
     @staticmethod
     def create_option_dict(start_date_func: Callable[[], datetime] = datetime.now,
-                           end_date: Optional[datetime] = None, start_date_col_name: str = "Start_Date", end_date_col_name: str = "End_Date", merge_id: str = "id") -> Dict[str, Any]:
+                           end_date: Optional[datetime] = '2999-12-31', start_date_col_name: str = "valid_from", end_date_col_name: str = "valid_to", merge_id: str = "id") -> Dict[str, Any]:
         """Generate option dictionary with default values (unless passed as argument) that are shared across all transformations.
 
         Args:
