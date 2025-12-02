@@ -18,16 +18,16 @@ A comprehensive data processing framework designed for Microsoft Fabric lakehous
 
 ## Overview
 
-BigHub DataProc Tools provides a robust, metadata-driven approach to data processing in Microsoft Fabric. The framework handles the complete ETL/ELT pipeline from data ingestion through validation to final output, with comprehensive audit trails and flexible configuration options.
+BH DataProc Tools provides metadata-driven approach to data processing in Microsoft Fabric from Raw to Bronze. The framework handles LT pipeline from data ingestion through validation to validated, currated and historizied output, with audit logs and flexible metadata configuration options.
 
 ### Key Features
 
-- **🔄 Multiple Data Sources**: CSV, JSON, Parquet, Delta, Excel, streaming data
+- **🔄 Multiple Data Sources**: CSV, JSON, Parquet, Delta, Excel, streaming data (only parquet in  MVP scope, others can be utilised after minor changes fo Framework)
 - **📊 Flexible Upload Modes**: SCD2, incremental, full overwrite, partitioned uploads
 - **✅ Data Validation**: Built-in validators for null checks, duplicates, primary key uniqueness
-- **🏗️ Delta Lake Integration**: Full support for Delta Lake operations in Microsoft Fabric
-- **📝 Simple Output**: Clean print() statements for easy monitoring
-- **🔧 Metadata-Driven**: Configuration stored in database tables for easy management
+- **🏗️ Delta Lake Integration**: Package tailored for Fabric Lakehouse
+- **📝 Simple Output**: Clean print() statements for easy monitoring and debugging in notebooks
+- **🔧 Metadata-Driven**: Configuration stored in database tables for easy metadata-driven management
 
 ## Architecture
 
@@ -66,13 +66,7 @@ The framework uses Microsoft Fabric's dual-warehouse architecture:
 - Microsoft Fabric workspace with Lakehouse and Warehouse capabilities
 - Two warehouses created: "DW_Config" and "DW_Audit"
 - Required database tables created (see Database Schema section)
-
-### Setup Steps
-
-1. **Upload Framework Files**: Copy all Python files to your Fabric workspace
-2. **Create Database Schema**: Run the SQL scripts to create required tables
-3. **Configure Connections**: Set up JDBC connection strings for both warehouses
-4. **Test Installation**: Run a simple transformation to verify setup
+- Required installation of python packages mention in requirements
 
 ## Quick Start
 
@@ -93,12 +87,6 @@ transformer.transform_tables()
 
 # Process specific tables
 transformer.transform_tables(table_filters={'table_name': 'customers'})
-
-# Process with custom options
-transformer.transform_tables(
-    read_options={'mergeSchema': 'true'},
-    upload_options={'checkpointLocation': '/lakehouse/default/_checkpoint'}
-)
 ```
 
 ## Framework Structure
@@ -188,11 +176,14 @@ Manages writing data to various destinations based on configuration.
 - `add_uploader_options()`: Set uploader-specific options
 
 **Supported Uploaders:**
-- `SCD2Uploader`: Slowly Changing Dimension Type 2
-- `UpsertUploader`: Generic upsert using configurable merge key columns (no historization)
-- `IncrementUploader`: Append new data
-- `FullUploader`: Complete table replacement
-- `PartitionedUploader`: Partitioned data uploads
+- `SCD2Uploader`: Slowly Changing Dimension Type 2 (write_mode: `merge`)
+- `UpsertUploader`: Generic upsert using configurable merge key columns (no historization) (write_mode: `upsert`)
+- `IncrementUploader`: Append new data (write_mode: `increment`)
+- `FullUploader`: Complete table replacement (write_mode: `full`)
+- `DebugUploader`: Display data without writing (write_mode: `debug`)
+- `StreamPartitionUploader`: Time-partitioned streaming uploads (write_mode: `stream-date-partition`)
+- `PartitionRewriteUploader`: Partitioned uploads with overwrite (write_mode: `PartitionRewrite`)
+- `BrandDatePartitionUploader`: Brand and date partitioned uploads (write_mode: `brand-date-partition`)
 
 ### Data Validation
 
@@ -266,7 +257,7 @@ Defines target tables and processing modes.
 | `source_id` | int | Foreign key to SourceDefinitions |
 | `table_name` | varchar(50) | Source table name |
 | `table_format` | varchar(50) | Target format |
-| `write_mode` | varchar(50) | Write mode: increment, full, merge |
+| `write_mode` | varchar(50) | Write mode: increment, full, merge, upsert, debug, stream-date-partition, PartitionRewrite, brand-date-partition |
 | `target_name` | varchar(50) | Target table name |
 
 #### `ColumnDefinitions`
@@ -297,7 +288,7 @@ Defines data quality validation rules.
 |--------|------|-------------|
 | `id` | int | Primary key |
 | `table_id` | int | Foreign key to TableDefinitions |
-| `validation` | varchar(50) | Validation type: ValueNotNull, DuplicateRows, PrimaryKeyUnique |
+| `validation` | varchar(50) | Validation type: ValueNotNull, DuplicateRows, PrimaryKeyUnique. |
 | `option_name` | varchar(50) | Validation option name |
 | `option_value` | varchar(50) | Validation option value |
 
@@ -367,13 +358,59 @@ VALUES (1, 1, 'mergeSchema', 'true');
 - `partitionBy`: Partition columns
 - `mergeKey`: Key columns for merge operations
 
+### Write Mode Configuration
+
+Configure write modes through `write_mode` column in `TableDefinitions`:
+
+**Write Modes:**
+- `increment`: Append new rows to existing table. Creates table if it doesn't exist.
+- `full`: Complete table replacement (overwrite). Replaces entire table with new data.
+- `merge`: SCD2 (Slowly Changing Dimension Type 2) merge. Maintains historical records with start/end dates.
+- `upsert`: Generic upsert operation. Updates existing records and inserts new ones based on merge key columns (no historization).
+- `debug`: Display data without writing to table. Useful for testing and debugging.
+- `stream-date-partition`: Time-partitioned streaming uploads. Partitions data by year/month/date/time for streaming scenarios.
+- `PartitionRewrite`: Partitioned uploads with dynamic partition overwrite. Overwrites only affected partitions.
+- `brand-date-partition`: Brand and date partitioned uploads. Partitions by brand and time dimensions.
+
 ### Validation Configuration
 
+Configure validations through `Validations` table. The `validation` column value must exactly match the validator's module name (case-sensitive).
 
 **Validation Types:**
-- `ValueNotNull`: Check for null values
-- `DuplicateRows`: Detect duplicate rows
-- `PrimaryKeyUnique`: Ensure primary key uniqueness
+- `ValueNotNull`: Check for null values in specified column. Requires `option_name='column'` and `option_value='<column_name>'`.
+- `DuplicateRows`: Detect duplicate rows across all columns. No options required.
+- `PrimaryKeyUnique`: Ensure primary key uniqueness. Optional `option_name='pk_col_names'` and `option_value='<comma-separated-columns>'` (defaults to "id" if not provided).
+
+**How It Works:**
+1. The framework reads validation rules from the `Validations` table
+2. For each rule, it finds the matching validator class by comparing `validation` column value with the validator's `_module_name()` return value
+3. The validator class is instantiated and `validate()` is called on the DataFrame
+4. Validation failures are logged to `ValidationFailures` table in the Audit warehouse
+
+**Example SQL Configuration:**
+
+```sql
+-- Example 1: Check that 'customer_id' column has no null values
+INSERT INTO [DW_Config].[R2B].[Validations] (table_id, validation, option_name, option_value)
+VALUES (1, 'ValueNotNull', 'column', 'customer_id');
+
+-- Example 2: Check for duplicate rows (no options needed)
+INSERT INTO [DW_Config].[R2B].[Validations] (table_id, validation, option_name, option_value)
+VALUES (1, 'DuplicateRows', NULL, NULL);
+
+-- Example 3: Check primary key uniqueness with custom PK columns
+INSERT INTO [DW_Config].[R2B].[Validations] (table_id, validation, option_name, option_value)
+VALUES (1, 'PrimaryKeyUnique', 'pk_col_names', 'customer_id,order_date');
+
+-- Example 4: Primary key uniqueness using default 'id' column
+INSERT INTO [DW_Config].[R2B].[Validations] (table_id, validation, option_name, option_value)
+VALUES (2, 'PrimaryKeyUnique', NULL, NULL);
+```
+
+**Validator Class Mapping:**
+- Database value `ValueNotNull` → `ValueNotNullValidator` class
+- Database value `DuplicateRows` → `DuplicateRowsValidator` class  
+- Database value `PrimaryKeyUnique` → `PrimaryKeyUniqueValidator` class
 
 ## Examples
 
@@ -432,45 +469,3 @@ except DataSourceEmptyException as e:
 except Exception as e:
     print(f"Processing failed: {str(e)}")
 ```
-
-## Troubleshooting
-
-### Common Issues
-
-#### Database Connection Issues
-```
-java.sql.SQLException: Login failed
-```
-**Solution:** Verify JDBC connection strings and ensure warehouses are accessible.
-
-#### Empty Data Sources
-```
-DataSourceEmptyException: Source table is empty
-```
-**Solution:** Check source data paths and ensure data exists at specified locations. Can be handled by defining only objects with some content.
-
-#### Validation Failures
-```
-ValueError: Transformed data failed validation
-```
-**Solution:** Review validation rules and check data quality in source tables.
-
-### Debugging Tips
-
-1. **Enable Verbose Output:** Use print statements to trace execution flow
-2. **Check Configuration:** Verify all required tables exist in Config warehouse
-3. **Test Connections:** Validate JDBC URLs independently
-4. **Review Logs:** Check Audit warehouse for detailed execution information
-
-### Performance Optimization
-
-1. **Partitioning:** Use appropriate partition strategies for large datasets
-2. **Checkpointing:** Configure checkpoint locations for streaming data
-3. **Schema Evolution:** Enable schema merging for evolving data structures
-4. **Batch Processing:** Use appropriate batch sizes for memory management
-
----
-
-**Framework Version:** 2.0  
-**Compatibility:** Microsoft Fabric Lakehouse  
-**Last Updated:** 2024
