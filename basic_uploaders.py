@@ -556,15 +556,12 @@ class UpsertUploader(UploadMode):
         spark = SparkSession.getActiveSession()
 
         # Try to check if table exists
+
         try:
-            is_delta_table = DeltaTable.isDeltaTable(spark, self.sink_path)
+            spark.table(self.sink_path)
+            is_delta_table = True
         except Exception:
-            # If path check fails, try checking as table
-            try:
-                spark.table(self.sink_path)
-                is_delta_table = True
-            except Exception:
-                is_delta_table = False
+            is_delta_table = False
         
         if not is_delta_table:  # create table if none exists
             write_opts = self._get_write_options()

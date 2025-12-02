@@ -22,3 +22,10 @@ from bh_dataproc_tools.basic_uploaders import (
 from bh_dataproc_tools.basic_validators import (
     ValueNotNullValidator
 )
+
+from bh_dataproc_tools.feedback_utils import (
+    WriteDeltaTableLogger,
+    RawToBronzeDeltaTableLogger,
+    StoredProcedureLogger,
+    LogIssuesLogger
+)

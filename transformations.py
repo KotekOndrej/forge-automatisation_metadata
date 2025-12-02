@@ -7,7 +7,7 @@ from pyspark.sql import DataFrame
 from pyspark.sql import SparkSession
 
 
-from bh_dataproc_tools.feedback_utils import RawToBronzeDeltaTableLogger, WriteDeltaTableLogger
+from bh_dataproc_tools.feedback_utils import RawToBronzeDeltaTableLogger, WriteDeltaTableLogger, StoredProcedureLogger, LogIssuesLogger
 from bh_dataproc_tools.metrics import MetricsHolder, DummyMetricsProvider
 
 from bh_dataproc_tools.dynamic_modules import FormatReader, UploadMode
@@ -53,6 +53,9 @@ class Transformer:
 
         self.writes_logging = False
         self.metrics = DummyMetricsProvider()
+        
+        # Initialize error logger for p_LogIssues
+        self.error_logger = LogIssuesLogger(audit_jdbc_url, audit_schema)
 
     # Todo maybe move as static method directly to readers
     def add_reader_options(self, reader: type[FormatReader], options: Dict[str, str]) -> 'Transformer':
@@ -88,7 +91,12 @@ class Transformer:
         self.table_uploader.add_transformation_options(transformation_id, options)
         return self
 
-    def with_write_logger(self, logger: type[WriteDeltaTableLogger] = RawToBronzeDeltaTableLogger, table_name: str = "LogLoad", logging_db="dbo") -> 'Transformer':
+    def with_write_logger(self, logger: type[WriteDeltaTableLogger] = RawToBronzeDeltaTableLogger, 
+                         table_name: str = "LogLoad", logging_db="dbo",
+                         procedure_name: Optional[str] = None,
+                         processing_phase: Optional[str] = None,
+                         pipeline_run_id: Optional[str] = None,
+                         timepath: Optional[str] = None) -> 'Transformer':
         """Turn on logging of inserts/ updates / deletes done to target tables.
         The metrics will be saved to Audit warehouse.
 
@@ -96,11 +104,36 @@ class Transformer:
             logger (type[WriteDeltaTableLogger]): Class that implements logging of modifications done to tables.
             table_name (str,optional): name of table to save data to. Defaults to "LogLoad".
             logging_db (str, optional): Name of schema in Audit warehouse where logging information is stored. Defaults to "dbo".
+            procedure_name (str, optional): Name of stored procedure (only for StoredProcedureLogger). Defaults to None.
+            processing_phase (str, optional): Processing phase identifier (only for StoredProcedureLogger). Defaults to None.
+            pipeline_run_id (str, optional): Pipeline run ID (only for StoredProcedureLogger). Defaults to None.
+            timepath (str, optional): Time path for processing (only for StoredProcedureLogger). Defaults to None.
 
         Returns:
             Transformer: Class with turned on write logging
         """
-        self.write_logger = logger(self.audit_jdbc_url, table_name, logging_db)
+        # Check if logger is StoredProcedureLogger and pass additional parameters
+        # Use logger name check to be more robust with imports
+        if logger.__name__ == 'StoredProcedureLogger' or logger == StoredProcedureLogger:
+            # Build kwargs for StoredProcedureLogger
+            logger_kwargs = {
+                'jdbc_url': self.audit_jdbc_url,
+                'table_name': table_name,
+                'logging_db_schema': logging_db
+            }
+            if procedure_name is not None:
+                logger_kwargs['procedure_name'] = procedure_name
+            if processing_phase is not None:
+                logger_kwargs['processing_phase'] = processing_phase
+            if pipeline_run_id is not None:
+                logger_kwargs['pipeline_run_id'] = pipeline_run_id
+            if timepath is not None:
+                logger_kwargs['timepath'] = timepath
+            
+            self.write_logger = logger(**logger_kwargs)
+        else:
+            # For other loggers, use standard initialization
+            self.write_logger = logger(self.audit_jdbc_url, table_name, logging_db)
 
         self.writes_logging = True
         return self
@@ -116,6 +149,19 @@ class Transformer:
             Transformer: Class with metrics sending turned on
         """
         self.metrics = MetricsHolder(connection_string, meter_name=meter_name)
+        return self
+
+    def with_error_logger(self, pipeline_run_id: Optional[str] = None) -> 'Transformer':
+        """Configure the error logger with pipeline run ID.
+
+        Args:
+            pipeline_run_id (str, optional): Pipeline run ID for error logging. Defaults to None (uses "TBD").
+
+        Returns:
+            Transformer: Class with configured error logger
+        """
+        if pipeline_run_id:
+            self.error_logger.pipeline_run_id = pipeline_run_id
         return self
 
     def transform_tables(self, table_filters: Optional[dict[str, Any]] = None, read_options: Optional[dict[str, Any]] = None, upload_options: Optional[dict[str, Any]] = None) -> None:
@@ -157,6 +203,9 @@ class Transformer:
         # FOR EACH TABLE DEFINITION
         selected_tables = tables_with_sources.collect()
         print(f"Tables to process: {[table['table_name'] for table in selected_tables]}.")
+
+        # Track failures to throw exception at the end
+        failures = []
 
         for row in selected_tables:
             table_id = row['id']
@@ -201,19 +250,65 @@ class Transformer:
             except Exception as e:
                 print(f"Error: Failed to process table {table_name}. Exception is {str(e)}")
                 self.metrics.up_failed()
+                
+                # Log error to p_LogIssues with issue_type='ERROR'
+                try:
+                    log_filters = (table_filters or {}).copy()
+                    log_filters['source_name'] = source_name
+                    
+                    # Use pipeline_run_id from write_logger if available
+                    pipeline_run_id = None
+                    if self.writes_logging and hasattr(self.write_logger, 'pipeline_run_id'):
+                        pipeline_run_id = self.write_logger.pipeline_run_id
+                    elif log_filters.get('pipeline_run_id'):
+                        pipeline_run_id = log_filters.get('pipeline_run_id')
+                    
+                    self.error_logger.log_error(
+                        target=target_table_name,
+                        error=e,
+                        used_filters=log_filters,
+                        source_name=source_name,
+                        pipeline_run_id=pipeline_run_id
+                    )
+                except Exception as log_error:
+                    print(f"Warning: Failed to log error to p_LogIssues: {str(log_error)}")
 
                 if self.writes_logging:
-                    self.write_logger.log_metrics(target_name, start_time, table_filters or {}, successful=False)
+                    # Pass full table name (with schema) and include source_name in filters
+                    log_filters = (table_filters or {}).copy()
+                    log_filters['source_name'] = source_name
+                    self.write_logger.log_metrics(target_table_name, start_time, log_filters, successful=False)
+                
+                # Collect failure information
+                failures.append({
+                    'table_name': table_name,
+                    'target_table_name': target_table_name,
+                    'source_name': source_name,
+                    'error': e
+                })
                 continue
 
             self.metrics.up_successfull()
             print(f"Finished processing table: {table_name}")
 
             if self.writes_logging:
-                self.write_logger.log_metrics(target_name, start_time, table_filters or {})
+                # Pass full table name (with schema) and include source_name in filters
+                log_filters = (table_filters or {}).copy()
+                log_filters['source_name'] = source_name
+                self.write_logger.log_metrics(target_table_name, start_time, log_filters)
 
         print("Processing completed")
         self.metrics.flush()  # send metrics
+        
+        # Throw exception at the end if there were any failures
+        if failures:
+            error_summary = "\n".join([
+                f"  - {f['table_name']} ({f['target_table_name']}): {str(f['error'])}"
+                for f in failures
+            ])
+            raise Exception(
+                f"Processing completed with {len(failures)} failure(s):\n{error_summary}"
+            )
 
     def transform(self, df, table_id):
         """Transform dataframe based on column definitions for the given table.
