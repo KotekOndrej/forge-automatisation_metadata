@@ -254,7 +254,7 @@ class WriteDeltaTableLogger(ABC):
             .withColumn("num_inserted_rows", F.coalesce(F.col("num_inserted_rows"), F.lit(0)))
             .withColumn("num_deleted_rows", F.coalesce(F.col("num_deleted_rows"), F.lit(0)))
             .withColumn("num_updated_rows", F.coalesce(F.col("num_updated_rows"), F.lit(0)))
-            .withColumn("data_written", F.coalesce(F.col("data_written_bytes"), F.lit(0)))
+            .withColumn("data_written_bytes", F.coalesce(F.col("data_written_bytes"), F.lit(0)))
             .withColumn("duration", F.coalesce(F.col("duration_ms"), F.lit(duration_ms)))
         )
 
@@ -357,7 +357,7 @@ class StoredProcedureLogger(WriteDeltaTableLogger):
             StructField('processing_phase', StringType(), True),
             StructField('bucket_ids', StringType(), True),
             StructField('timepath', StringType(), True),
-            StructField('data_written', LongType(), True),
+            StructField('data_written_bytes', LongType(), True),
             StructField('number_copied_rows', LongType(), True),
             StructField('number_inserted_rows', LongType(), True),
             StructField('number_updated_rows', LongType(), True),
@@ -376,7 +376,7 @@ class StoredProcedureLogger(WriteDeltaTableLogger):
             row_data.get('processing_phase'),
             row_data.get('bucket_ids'),
             row_data.get('timepath'),
-            row_data.get('data_written'),
+            row_data.get('data_written_bytes'),
             row_data.get('number_copied_rows'),
             row_data.get('number_inserted_rows'),
             row_data.get('number_updated_rows'),
@@ -419,7 +419,7 @@ class StoredProcedureLogger(WriteDeltaTableLogger):
             'table_name': table_name,
             'bucket_ids': used_filters.get('bucket_ids', None),
             'timepath': used_filters.get('timepath', self.timepath),
-            'data_written': row['data_written'],
+            'data_written_bytes': row['data_written_bytes'],
             'number_copied_rows': None,  # Not available for R2B, only Src2R
             'number_inserted_rows': row['num_inserted_rows'] if row['num_inserted_rows'] else 0,
             'number_updated_rows': row['num_updated_rows'] if row['num_updated_rows'] else 0,
