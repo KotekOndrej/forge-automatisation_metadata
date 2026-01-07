@@ -364,7 +364,7 @@ class StoredProcedureLogger(WriteDeltaTableLogger):
             StructField('number_deleted_rows', LongType(), True),
             StructField('duration', LongType(), True),
             StructField('throughput', LongType(), True),
-            StructField('last_modified', TimestampType(), True),
+            StructField('end_datetime', TimestampType(), True),
             StructField('start_datetime', TimestampType(), True),
         ])
         
@@ -383,7 +383,7 @@ class StoredProcedureLogger(WriteDeltaTableLogger):
             row_data.get('number_deleted_rows'),
             row_data.get('duration'),
             row_data.get('throughput'),
-            row_data.get('last_modified'),
+            row_data.get('end_datetime'),
             row_data.get('start_datetime'),
         )]
         
@@ -406,18 +406,9 @@ class StoredProcedureLogger(WriteDeltaTableLogger):
         # Parse schema and table name from target
         schema_name, table_name = self._parse_table_name(target)
         
-        # Prepare data to get metrics
+        # Prepare and extract data to get metrics
         df_with_metrics = self.prepare_data(target, start_time, successful)
-        
-        # Extract metrics from DataFrame (should be single row)
-        row = df_with_metrics.first()
-        
-        # Calculate throughput (bytes per second, or None if duration is 0)
-        duration_ms = row['duration'] if row['duration'] else 0
-        data_written = row['data_written'] if row['data_written'] else 0
-        throughput = None
-        if duration_ms > 0:
-            throughput = int((data_written * 1000) / duration_ms)  # bytes per second
+        row = df_with_metrics.first() # should be single row)
         
         # Prepare row data for stored procedure
         row_data = {
@@ -428,18 +419,17 @@ class StoredProcedureLogger(WriteDeltaTableLogger):
             'table_name': table_name,
             'bucket_ids': used_filters.get('bucket_ids', None),
             'timepath': used_filters.get('timepath', self.timepath),
-            'data_written': data_written,
-            'number_copied_rows': None,  # Not available from Delta history
+            'data_written': row['data_written'],
+            'number_copied_rows': None,  # Not available for R2B, only Src2R
             'number_inserted_rows': row['num_inserted_rows'] if row['num_inserted_rows'] else 0,
             'number_updated_rows': row['num_updated_rows'] if row['num_updated_rows'] else 0,
             'number_deleted_rows': row['num_deleted_rows'] if row['num_deleted_rows'] else 0,
             'duration': duration_ms,
-            'throughput': throughput,
-            'last_modified': datetime.now(),
+            'throughput': None,
+            'end_datetime': datetime.now(),
             'start_datetime': start_time
         }
         
-        # Call stored procedure
         self._call_stored_procedure(row_data)
 
 
@@ -498,7 +488,6 @@ class LogIssuesLogger:
                 return str(value)
         
         # Build stored procedure call - common parameters for error logging
-        # Adjust parameter names based on your actual stored procedure signature
         params = []
         
         # Common error logging parameters
@@ -538,7 +527,6 @@ class LogIssuesLogger:
                 self._write_via_dataframe(row_data)
             except Exception as fallback_error:
                 print(f"Error in fallback write: {str(fallback_error)}")
-                # Don't raise - we don't want error logging to break the main process
     
     def _write_via_dataframe(self, row_data: dict):
         """
@@ -567,6 +555,7 @@ class LogIssuesLogger:
             row_data.get('schema_name'),
             row_data.get('table_name'),
             row_data.get('message'),
+            row_data.get('inserted_dt'),
         )]
         
         df = self.spark.createDataFrame(data, schema)
@@ -587,13 +576,9 @@ class LogIssuesLogger:
         if used_filters is None:
             used_filters = {}
         
-        # Parse schema and table name from target
+        # Parse schema and table name from target, get and truncate error
         schema_name, table_name = self._parse_table_name(target)
-        
-        # Get error message and details
         message = str(error)
-        
-        # Truncate if too long (SQL Server VARCHAR limits)
         if len(message) > 4000:
             message = message[:3997] + "..."
         
@@ -606,7 +591,8 @@ class LogIssuesLogger:
             'source_name': source_name or used_filters.get('source_name', None),
             'schema_name': schema_name,
             'table_name': table_name,
-            'message': message
+            'message': message,
+            'inserted_dt': datetime.now()
         }
         
         # Call stored procedure (with error handling to not break main process)
@@ -614,4 +600,3 @@ class LogIssuesLogger:
             self._call_stored_procedure(row_data)
         except Exception as log_error:
             print(f"Warning: Failed to log error to p_LogIssues: {str(log_error)}")
-            # Don't raise - we don't want error logging to break the main process
