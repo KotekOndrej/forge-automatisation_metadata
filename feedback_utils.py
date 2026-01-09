@@ -424,14 +424,13 @@ class StoredProcedureLogger(WriteDeltaTableLogger):
             'number_inserted_rows': row['num_inserted_rows'] if row['num_inserted_rows'] else 0,
             'number_updated_rows': row['num_updated_rows'] if row['num_updated_rows'] else 0,
             'number_deleted_rows': row['num_deleted_rows'] if row['num_deleted_rows'] else 0,
-            'duration': duration_ms,
+            'duration': int((datetime.now() - start_time).total_seconds()),
             'throughput': None,
             'end_datetime': datetime.now(),
             'start_datetime': start_time
         }
         
         self._call_stored_procedure(row_data)
-
 
 class LogIssuesLogger:
     """
