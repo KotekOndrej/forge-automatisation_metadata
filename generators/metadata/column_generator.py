@@ -1,0 +1,230 @@
+import pandas as pd
+from generators.base import BaseMetadataGenerator
+from fabric.connection import get_fabric_connection
+from utils.type_formatter import (
+    normalize_name, format_data_type, apply_type_mapping, is_empty
+)
+
+INCREMENTAL_COLUMN_NAME = "valid_from"
+
+
+class ColumnGenerator(BaseMetadataGenerator):
+    """
+    Načte sloupce ze zdrojové DB a uloží je do def.ColumnDefinitions.
+
+    Logika sloupců:
+    - default_column_name  → skript vždy přepisuje (lowercase source_column_name)
+    - default_data_type    → skript vždy přepisuje (formatted + mapped data type)
+    - custom_column_name   → pouze uživatel, skript nikdy nesahá
+    - custom_data_type     → pouze uživatel, skript nikdy nesahá
+    """
+
+    def __init__(self, *args, df_objects: pd.DataFrame = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.df_objects = df_objects
+
+    def generate(self) -> dict:
+        conn_str   = self.connector.build_connection_string(self.credentials, self.database_name)
+        query      = self.connector.get_column_query(self.schema_name, self.object_list, self.is_lowercase)
+        df_columns = self.connector.run_query(conn_str, query)
+        df_columns = self._enrich(df_columns)
+
+        self.df_columns = df_columns
+        results         = {}
+
+        conn = get_fabric_connection(write=True)
+        try:
+            cursor = conn.cursor()
+
+            for _, obj_row in self.df_objects.iterrows():
+                obj_name        = obj_row["object_name"]
+                stored_obj_name = normalize_name(obj_name, self.is_lowercase)
+
+                # Načti object_id
+                cursor.execute("""
+                    SELECT object_id
+                    FROM [def].[ObjectDefinitions]
+                    WHERE source_definitions_id  = ?
+                      AND source_db_name         = ?
+                      AND source_schema_name     = ?
+                      AND LOWER(source_table_name) = LOWER(?)
+                """,
+                    self.source_def["source_definitions_id"],
+                    self.database_name.lower(),
+                    self.schema_name.lower(),
+                    stored_obj_name,
+                )
+                obj_record = cursor.fetchone()
+                if obj_record is None:
+                    print(f"  ⚠  object_id nenalezen pro {obj_name}, přeskakuji.")
+                    continue
+                object_id = obj_record[0]
+
+                src_cols      = df_columns[df_columns["object_name"] == obj_name]
+                src_col_names = set(src_cols["column_name"].tolist())
+
+                # Existující sloupce v DB
+                cursor.execute("""
+                    SELECT column_id, source_column_name, is_active, is_deleted
+                    FROM [def].[ColumnDefinitions]
+                    WHERE object_id = ?
+                """, object_id)
+                existing_rows = {
+                    row[1]: {"column_id": row[0], "is_active": row[2], "is_deleted": row[3]}
+                    for row in cursor.fetchall()
+                }
+
+                stats           = {"inserted": [], "updated": [], "deleted": [], "inactive": []}
+                incremental_col = None
+
+                for _, col in src_cols.iterrows():
+                    col_name = col["column_name"]
+
+                    if col_name.lower() == INCREMENTAL_COLUMN_NAME:
+                        incremental_col = col_name
+
+                    existing = existing_rows.get(col_name)
+                    vals     = self._prepare_vals(col)
+
+                    if existing is None:
+                        # INSERT – custom_* zůstávají NULL, vyplní uživatel
+                        cursor.execute("""
+                            INSERT INTO [def].[ColumnDefinitions] (
+                                object_id, source_column_name, ordinal_position,
+                                source_data_type, formatted_data_type,
+                                max_length, precision, scale,
+                                is_nullable, is_primary_key, default_value, column_description,
+                                default_column_name, default_data_type,
+                                custom_column_name, custom_data_type,
+                                is_active, is_deleted
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, 0)
+                        """,
+                            object_id, col_name, vals["ordinal_position"],
+                            vals["source_data_type"], vals["formatted_data_type"],
+                            vals["max_length"], vals["precision"], vals["scale"],
+                            vals["is_nullable"], vals["is_primary_key"],
+                            vals["default_value"], vals["column_description"],
+                            vals["default_column_name"], vals["default_data_type"],
+                        )
+                        stats["inserted"].append(col_name)
+
+                    else:
+                        # UPDATE – přepiš pouze default_*, custom_* nikdy neměň
+                        cursor.execute("""
+                            UPDATE [def].[ColumnDefinitions]
+                            SET
+                                ordinal_position    = ?,
+                                source_data_type    = ?,
+                                formatted_data_type = ?,
+                                max_length          = ?,
+                                precision           = ?,
+                                scale               = ?,
+                                is_nullable         = ?,
+                                default_value       = ?,
+                                column_description  = ?,
+                                default_column_name = ?,
+                                default_data_type   = ?,
+                                is_deleted          = 0,
+                                updated_at          = SYSUTCDATETIME()
+                            WHERE column_id = ?
+                        """,
+                            vals["ordinal_position"],
+                            vals["source_data_type"], vals["formatted_data_type"],
+                            vals["max_length"], vals["precision"], vals["scale"],
+                            vals["is_nullable"],
+                            vals["default_value"], vals["column_description"],
+                            vals["default_column_name"], vals["default_data_type"],
+                            existing["column_id"],
+                        )
+                        stats["updated"].append(col_name)
+                        if existing["is_active"] == 0:
+                            stats["inactive"].append(col_name)
+
+                # Smazané sloupce → is_deleted=1
+                for col_name, existing in existing_rows.items():
+                    if col_name not in src_col_names and existing["is_deleted"] == 0:
+                        cursor.execute("""
+                            UPDATE [def].[ColumnDefinitions]
+                            SET is_deleted = 1, updated_at = SYSUTCDATETIME()
+                            WHERE column_id = ?
+                        """, existing["column_id"])
+                        stats["deleted"].append(col_name)
+
+                # Inkrementální sloupec → aktualizuj ObjectDefinitions
+                if incremental_col:
+                    cursor.execute("""
+                        UPDATE [def].[ObjectDefinitions]
+                        SET
+                            increment_col = ?,
+                            write_mode    = CASE WHEN write_mode = 'full' THEN 'increment' ELSE write_mode END
+                        WHERE object_id = ?
+                    """, incremental_col, object_id)
+
+                stats["incremental_col"] = incremental_col
+                results[obj_name]        = stats
+
+        finally:
+            conn.close()
+
+        return results
+
+    def post_generate(self, results: dict):
+        for obj_name, stats in results.items():
+            obj_cols = self.df_columns[self.df_columns["object_name"] == obj_name]
+            has_pk   = obj_cols["is_primary_key"].any()
+            obj_type = self.df_objects[self.df_objects["object_name"] == obj_name]["object_type"].values[0]
+
+            print(f"\n  ┌─ {obj_name}  [{obj_type}]")
+            print(f"  │  ✓ Nově vloženo   : {len(stats['inserted'])}")
+            print(f"  │  ↺ Aktualizováno  : {len(stats['updated'])}")
+
+            if not has_pk:
+                if obj_type == "VIEW":
+                    print(f"  │  ⚠  VIEW – PK není definován, lze doplnit ručně v ColumnDefinitions")
+                else:
+                    print(f"  │  ⚠  Tabulka nemá PK – zkontrolujte zdroj nebo doplňte ručně")
+
+            if stats["incremental_col"]:
+                print(f"  │  ⟳ Inkrementální sloupec: {stats['incremental_col']}")
+                print(f"  │    → write_mode nastaven na 'increment'")
+
+            if stats["deleted"]:
+                print(f"  │  ✗ Smazáno ze zdroje (is_deleted=1):")
+                for col in stats["deleted"]:
+                    print(f"  │    - {col}")
+
+            if stats["inactive"]:
+                print(f"  │  ⚠  Neaktivní sloupce (is_active=0):")
+                for col in stats["inactive"]:
+                    print(f"  │    - {col}")
+
+            print(f"  └{'─' * 50}")
+
+    def _enrich(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Přidá formatted_data_type a default_data_type (po aplikaci mapování)."""
+        df = df.copy()
+        df["formatted_data_type"] = df.apply(
+            lambda r: format_data_type(r["data_type"], r.get("max_length"), r.get("precision"), r.get("scale")),
+            axis=1,
+        )
+        df["default_data_type"] = df.apply(
+            lambda r: apply_type_mapping(r["formatted_data_type"], r["data_type"], self.type_mappings),
+            axis=1,
+        )
+        return df
+
+    def _prepare_vals(self, col) -> dict:
+        return {
+            "source_data_type":    col["data_type"],
+            "formatted_data_type": col["formatted_data_type"],
+            "default_data_type":   col["default_data_type"],
+            "default_column_name": normalize_name(col["column_name"], self.is_lowercase),
+            "ordinal_position":    int(col["ordinal_position"]),
+            "max_length":          None if is_empty(col.get("max_length"))        else int(col["max_length"]),
+            "precision":           None if is_empty(col.get("precision"))         else int(col["precision"]),
+            "scale":               None if is_empty(col.get("scale"))             else int(col["scale"]),
+            "is_nullable":         1 if str(col["is_nullable"]).upper() in ("YES", "TRUE", "1") else 0,
+            "is_primary_key":      int(col["is_primary_key"]),
+            "default_value":       None if pd.isna(col.get("default_value"))      else str(col["default_value"]),
+            "column_description":  None if pd.isna(col.get("column_description")) else str(col["column_description"]),
+        }

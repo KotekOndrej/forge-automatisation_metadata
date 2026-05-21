@@ -1,0 +1,100 @@
+import pandas as pd
+from generators.base import BaseMetadataGenerator
+from fabric.connection import get_fabric_connection
+from utils.type_formatter import normalize_name
+
+
+class ObjectGenerator(BaseMetadataGenerator):
+    """
+    Načte objekty ze zdrojové DB a uloží je do def.ObjectDefinitions.
+    """
+
+    def generate(self) -> dict:
+        conn_str   = self.connector.build_connection_string(self.credentials, self.database_name)
+        query      = self.connector.get_object_query(self.schema_name, self.object_list, self.is_lowercase)
+        df_objects = self.connector.run_query(conn_str, query)
+
+        self.df_objects     = df_objects
+        self.objects_missing = [
+            o for o in self.object_list
+            if normalize_name(o, self.is_lowercase) not in [x.lower() for x in df_objects["object_name"].tolist()]
+        ]
+
+        results       = {}
+        target_schema = f"{self.source_def['short_name']}_{self.database_name}_{self.schema_name}".lower()
+
+        conn = get_fabric_connection(write=True)
+        try:
+            cursor = conn.cursor()
+
+            for _, obj_row in df_objects.iterrows():
+                obj_name        = obj_row["object_name"]
+                stored_obj_name = normalize_name(obj_name, self.is_lowercase)
+
+                cursor.execute("""
+                    SELECT object_id
+                    FROM [def].[ObjectDefinitions]
+                    WHERE source_definitions_id  = ?
+                      AND source_db_name         = ?
+                      AND source_schema_name     = ?
+                      AND LOWER(source_table_name) = LOWER(?)
+                """,
+                    self.source_def["source_definitions_id"],
+                    self.database_name.lower(),
+                    self.schema_name.lower(),
+                    stored_obj_name,
+                )
+                existing = cursor.fetchone()
+
+                if existing:
+                    results[obj_name] = "exists"
+                else:
+                    cursor.execute("""
+                        INSERT INTO [def].[ObjectDefinitions] (
+                            source_definitions_id,
+                            source_db_name,
+                            source_schema_name,
+                            source_table_name,
+                            target_schema_name,
+                            target_table_name,
+                            layers_id,
+                            write_mode,
+                            active_flag
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                        self.source_def["source_definitions_id"],
+                        self.database_name.lower(),
+                        self.schema_name.lower(),
+                        stored_obj_name,
+                        target_schema,
+                        stored_obj_name,
+                        1,
+                        "full",
+                        1,
+                    )
+                    results[obj_name] = "inserted"
+
+        finally:
+            conn.close()
+
+        return results
+
+    def post_generate(self, results: dict):
+        inserted = [k for k, v in results.items() if v == "inserted"]
+        existing = [k for k, v in results.items() if v == "exists"]
+        target_schema = f"{self.source_def['short_name']}_{self.database_name}_{self.schema_name}".lower()
+
+        if inserted:
+            print(f"  ✓ Nově vloženo ({len(inserted)}):")
+            for obj in inserted:
+                print(f"     + {normalize_name(obj, self.is_lowercase)} → {target_schema}.{normalize_name(obj, self.is_lowercase)}")
+
+        if existing:
+            print(f"  ⚠  Již existuje, přeskočeno ({len(existing)}):")
+            for obj in existing:
+                print(f"     ~ {obj}")
+
+        if self.objects_missing:
+            print(f"  ✗ Nenalezeno ve zdroji ({len(self.objects_missing)}):")
+            for obj in self.objects_missing:
+                print(f"     - {obj}")

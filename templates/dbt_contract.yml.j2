@@ -1,0 +1,19 @@
+models:
+  - name: {{ model_name }}
+    config:
+      contract:
+        enforced: true
+    columns:
+{% for col in columns %}
+      - name: {{ col.target_column_name }}
+        data_type: {{ col.target_data_type }}
+{% if col.constraints %}
+        constraints:
+{% for constraint in col.constraints %}
+          - type: {{ constraint }}
+{% endfor %}
+{% endif %}
+{% if col.column_description %}
+        description: "{{ col.column_description }}"
+{% endif %}
+{% endfor %}

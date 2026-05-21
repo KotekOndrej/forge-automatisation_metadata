@@ -1,0 +1,17 @@
+# ============================================================
+# On-Prem DB Introspection & dbt Generator
+# ============================================================
+
+# Databázové připojení
+pyodbc==5.2.0
+sqlalchemy==2.0.40
+
+# Pandas
+pandas==2.2.3
+
+# Azure autentizace
+azure-identity==1.21.0
+azure-keyvault-secrets==4.9.0
+
+# Jinja2 šablony
+jinja2==3.1.6

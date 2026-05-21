@@ -1,0 +1,43 @@
+import math
+
+
+def is_empty(val) -> bool:
+    """Vrací True pokud je hodnota None nebo NaN."""
+    return val is None or (isinstance(val, float) and math.isnan(val))
+
+
+def format_data_type(data_type: str, max_length, precision, scale) -> str:
+    """
+    Sestaví datový typ včetně délky/přesnosti.
+    Příklady:
+        nvarchar + 255      → nvarchar(255)
+        nvarchar + -1       → nvarchar(max)
+        decimal + 19, 2     → decimal(19,2)
+        int                 → int
+    """
+    dt = data_type.lower()
+
+    if not is_empty(max_length):
+        length = "max" if int(max_length) == -1 else str(int(max_length))
+        return f"{dt}({length})"
+
+    if not is_empty(precision) and not is_empty(scale):
+        return f"{dt}({int(precision)},{int(scale)})"
+
+    if not is_empty(precision):
+        return f"{dt}({int(precision)})"
+
+    return dt
+
+
+def apply_type_mapping(formatted_type: str, raw_type: str, type_mappings: dict) -> str:
+    """
+    Aplikuje mapování datových typů z DataTypeMapping.
+    Pokud mapování neexistuje, vrátí formatted_type beze změny.
+    """
+    return type_mappings.get(raw_type.lower(), formatted_type)
+
+
+def normalize_name(name: str, is_lowercase: bool) -> str:
+    """Normalizuje název objektu/sloupce podle příznaku is_lowercase."""
+    return name.lower() if is_lowercase else name

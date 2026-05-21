@@ -1,0 +1,179 @@
+from abc import ABC, abstractmethod
+
+
+class BaseGenerator(ABC):
+    """
+    Abstraktní základní třída pro všechny generátory.
+    Definuje společný životní cyklus: validate → pre_generate → generate → post_generate.
+    """
+
+    def __init__(self, source_def: dict):
+        self.source_def = source_def
+        self.name       = self.__class__.__name__
+        self.errors     = []
+        self.result     = None
+
+    def run(self) -> bool:
+        """
+        Orchestruje životní cyklus generátoru.
+        Vrací True při úspěchu, False při chybě.
+        """
+        try:
+            print(f"\n[ {self.name} ] Spouštím...")
+            self.validate()
+            self.pre_generate()
+            self.result = self.generate()
+            self.post_generate(self.result)
+            return True
+        except Exception as e:
+            self.on_error(e)
+            return False
+
+    @abstractmethod
+    def generate(self):
+        """Hlavní logika generátoru. Musí být implementována."""
+        ...
+
+    @abstractmethod
+    def validate(self):
+        """Ověří vstupní data před generováním. Musí být implementována."""
+        ...
+
+    def pre_generate(self):
+        """Příprava před generováním. Volitelné přepsání."""
+        pass
+
+    def post_generate(self, result):
+        """Report po generování. Volitelné přepsání."""
+        pass
+
+    def on_error(self, error: Exception):
+        """Zpracování chyby. Volitelné přepsání."""
+        print(f"  ✗ [{self.name}] Chyba: {error}")
+        self.errors.append(error)
+
+
+class BaseMetadataGenerator(BaseGenerator):
+    """
+    Základní třída pro metadata generátory.
+    Čtou ze zdrojové DB a píší do Fabric SQL DB.
+    """
+
+    def __init__(
+        self,
+        source_def:    dict,
+        connector,
+        credentials:   dict,
+        database_name: str,
+        schema_name:   str,
+        object_list:   list,
+        type_mappings: dict,
+        is_lowercase:  bool,
+    ):
+        super().__init__(source_def)
+        self.connector     = connector
+        self.credentials   = credentials
+        self.database_name = database_name
+        self.schema_name   = schema_name
+        self.object_list   = object_list
+        self.type_mappings = type_mappings
+        self.is_lowercase  = is_lowercase
+
+    def validate(self):
+        if not self.object_list:
+            raise ValueError("object_list nesmí být prázdný.")
+        if not self.database_name:
+            raise ValueError("database_name nesmí být prázdný.")
+        if not self.schema_name:
+            raise ValueError("schema_name nesmí být prázdný.")
+
+
+class BaseDbtGenerator(BaseGenerator):
+    """
+    Základní třída pro dbt generátory.
+    Čtou metadata z Fabric SQL DB a generují soubory.
+    """
+
+    def __init__(
+        self,
+        source_def:    dict,
+        object_list:   list,
+        database_name: str,
+        schema_name:   str,
+        output_path:   str,
+    ):
+        super().__init__(source_def)
+        self.object_list   = object_list
+        self.database_name = database_name
+        self.schema_name   = schema_name
+        self.output_path   = output_path
+
+    @property
+    @abstractmethod
+    def output_filename(self) -> str:
+        """Název výstupního souboru."""
+        ...
+
+    def validate(self):
+        if not self.object_list:
+            raise ValueError("object_list nesmí být prázdný.")
+
+    def _load_metadata(self, object_name: str) -> tuple:
+        """
+        Načte ObjectDefinition + ColumnDefinitions z Fabric SQL DB.
+        Vrací (object_row, columns_df).
+        """
+        import pandas as pd
+        from fabric.connection import get_fabric_connection
+
+        conn = get_fabric_connection()
+        try:
+            cursor = conn.cursor()
+
+            # ObjectDefinition
+            cursor.execute("""
+                SELECT od.*
+                FROM [def].[ObjectDefinitions] od
+                JOIN [def].[SourceDefinitions] sd ON sd.source_definitions_id = od.source_definitions_id
+                WHERE od.source_definitions_id = ?
+                  AND od.source_db_name        = ?
+                  AND od.source_schema_name    = ?
+                  AND LOWER(od.source_table_name) = LOWER(?)
+            """,
+                self.source_def["source_definitions_id"],
+                self.database_name.lower(),
+                self.schema_name.lower(),
+                object_name,
+            )
+            obj_row = cursor.fetchone()
+            if obj_row is None:
+                raise ValueError(
+                    f"Objekt '{object_name}' nenalezen v ObjectDefinitions. "
+                    f"Spusť nejdřív metadata generátor."
+                )
+            obj_columns  = [col[0] for col in cursor.description]
+            obj_dict     = dict(zip(obj_columns, obj_row))
+
+            # ColumnDefinitions
+            cursor.execute("""
+                SELECT column_id, source_column_name, ordinal_position,
+                    source_data_type, formatted_data_type,
+                    default_column_name, default_data_type,
+                    custom_column_name, custom_data_type,
+                    max_length, precision, scale,
+                    is_nullable, is_primary_key, default_value, column_description
+                FROM [def].[ColumnDefinitions]
+                WHERE object_id = ?
+                  AND is_active  = 1
+                  AND is_deleted = 0
+                ORDER BY ordinal_position
+            """, obj_dict["object_id"])
+
+            col_rows    = cursor.fetchall()
+            col_columns = [col[0] for col in cursor.description]
+            cols_df     = pd.DataFrame([dict(zip(col_columns, r)) for r in col_rows])
+
+            return obj_dict, cols_df
+
+        finally:
+            conn.close()
