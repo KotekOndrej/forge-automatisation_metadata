@@ -1,8 +1,12 @@
 # ============================================================
 # Sdílená autentizace – jeden token pro Fabric i Git
 # ============================================================
-from azure.identity import InteractiveBrowserCredential
-from azure.core.credentials import AccessToken
+from azure.identity import (
+    AzureCliCredential,
+    ChainedTokenCredential,
+    InteractiveBrowserCredential,
+)
+from azure.core.credentials import AccessToken, TokenCredential
 import time
 
 # Scopes
@@ -10,17 +14,22 @@ FABRIC_SCOPE   = "https://database.windows.net/.default"
 DEVOPS_SCOPE   = "499b84ac-1321-427f-aa17-267ca6975798/.default"
 
 # Singleton
-_credential: InteractiveBrowserCredential = None
-_tokens: dict[str, AccessToken]           = {}
+_credential: TokenCredential = None
+_tokens: dict[str, AccessToken] = {}
 
 
-def get_credential() -> InteractiveBrowserCredential:
-    """Vrátí sdílenou instanci InteractiveBrowserCredential."""
+def get_credential() -> TokenCredential:
+    """
+    Vrátí sdílenou credential.
+    1) AzureCliCredential – po `az login` drží ~90 dní bez interakce.
+    2) InteractiveBrowserCredential – fallback, když uživatel není přihlášen v az CLI.
+    """
     global _credential
     if _credential is None:
-        print("  → Přihlašování (otevře se prohlížeč)...")
-        _credential = InteractiveBrowserCredential()
-        print("  ✓ Přihlášení úspěšné.")
+        _credential = ChainedTokenCredential(
+            AzureCliCredential(),
+            InteractiveBrowserCredential(),
+        )
     return _credential
 
 
