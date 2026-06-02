@@ -203,6 +203,70 @@ Mapování datových typů per SourceType.
 
 ---
 
+## Šablony (`templates/`)
+
+Jinja2 šablony, ze kterých dbt generátory renderují výstupy.
+
+### Soubory v `templates/`
+
+| Soubor | Komu patří | Lookup |
+|--------|------------|--------|
+| `dbt_contract.yml.j2` | `DbtContractGenerator` | Jedna šablona pro všechny zdroje |
+| `dbt_model_{source_id}_{write_mode}.sql.j2` | `DbtModelGenerator` | **Strict** podle `source_id` + `write_mode` |
+
+`source_id` = `source_definitions_id` z `def.SourceDefinitions` (to samé, co dáváš do `--source-id`).
+`write_mode` ∈ `full` / `increment` (uložené v `def.ObjectDefinitions.write_mode`, autodetekce z `valid_from`).
+
+Příklady: `dbt_model_3_full.sql.j2`, `dbt_model_3_increment.sql.j2`, `dbt_model_5_full.sql.j2` (Nielsen), `dbt_model_7_increment.sql.j2` (S4HANA).
+
+**Žádný fallback** – chybějící šablona = `FileNotFoundError`. Každý zdroj a mode musí mít svůj soubor.
+
+### Custom Jinja2 delimitery v model šablonách
+
+Aby dbt syntaxe (`{{ }}` a `{% %}`) prošla beze změny do výstupu, model šablony používají posunuté delimitery:
+
+| Účel | Framework Jinja2 | dbt Jinja (passthrough) |
+|------|------------------|-------------------------|
+| Proměnná | `<< var >>` | `{{ var }}` |
+| Blok | `<% if ... %>` | `{% if ... %}` |
+
+Contract šablona (`dbt_contract.yml.j2`) tohle nepotřebuje – renderuje se klasickými `{{ }}`/`{% %}`.
+
+### Co generátor do model šablony předává
+
+| Proměnná | Obsah |
+|----------|-------|
+| `source_name` | `lh_raw_{target_schema}` (zdroj v dbt) |
+| `table_name` | `target_table_name` (lowercased, sedí na LH_Raw) |
+| `write_mode` | `full` / `increment` |
+| `unique_key` | List PK sloupců pro merge, např. `['id', 'version']` (jen u `increment`) |
+| `source_columns` | Hotový SELECT seznam s aliasy (custom > default) |
+| `obj` | Celý `obj_dict` z `def.ObjectDefinitions` – forward-compat pro `bucket_by`, `partition_by`, `cluster_by`, … |
+
+### Auto-generated × custom code separator
+
+Model šablony **musí** obsahovat řádek:
+```sql
+-- ═══ CUSTOM CODE — edit below this line ═══
+```
+
+- Nad separátorem = auto-generated zóna. Přepíše se při každém spuštění.
+- Pod separátorem = ruční SQL uživatele. Při regeneraci se **zachová** ze stávajícího souboru.
+- Při prvním běhu se použije initial custom kód ze šablony (typicky `SELECT * FROM source`).
+
+### Přidání šablon pro nový zdroj
+
+1. V `def.SourceDefinitions` zjisti `source_definitions_id` zdroje (např. `8` pro nový systém).
+2. Zkopíruj existující šablony jako základ:
+   ```powershell
+   Copy-Item templates\dbt_model_3_full.sql.j2      templates\dbt_model_8_full.sql.j2
+   Copy-Item templates\dbt_model_3_increment.sql.j2 templates\dbt_model_8_increment.sql.j2
+   ```
+3. Uprav specifika zdroje (jiná materializace, hashkey CTE, custom WHERE filtr...). Zachovej **CUSTOM_SEPARATOR** řádek.
+4. Když zdroj nepotřebuje increment (nebo full), prostě tu šablonu nedělej – framework ji vyžaduje jen pro write_mode, který reálně používá nějaký objekt zdroje.
+
+---
+
 ## Registrace nového on-prem zdroje
 
 1. **Přidej secrets do KV** (`prd-fabric-kfqj-kv-1`):
