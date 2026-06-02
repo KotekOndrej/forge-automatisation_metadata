@@ -1,5 +1,6 @@
 import json
 from fabric.connection import get_fabric_connection
+from vault import get_secret
 
 
 def load_source_definition(source_id: int = None, source_name: str = None) -> dict:
@@ -64,34 +65,46 @@ def load_type_mappings(source_type_id: int) -> dict:
 
 def get_credentials(source_def: dict) -> dict:
     """
-    Načte credentials z Key Vaultu nebo z connection_json.
-    Priorita: Key Vault > connection_json.
+    KV-only: server/port/auth_type čteno z connection_json (non-secret),
+    secrets (username, password) z Key Vaultu podle key_vault_secrets_json.
+
+    Pro auth_type='windows' se KV přeskočí – Trusted Connection.
+
+    key_vault_url v záznamu (volitelný) přebíjí defaultní centrální vault.
     """
-    if source_def["key_vault_url"] and source_def["key_vault_secrets_json"]:
-        from azure.identity         import InteractiveBrowserCredential
-        from azure.keyvault.secrets import SecretClient
-
-        secrets_map = json.loads(source_def["key_vault_secrets_json"])
-        kv_url      = source_def["key_vault_url"]
-        kv_client   = SecretClient(vault_url=kv_url, credential=InteractiveBrowserCredential())
-
-        credentials = {}
-        for key, secret_name in secrets_map.items():
-            credentials[key] = kv_client.get_secret(secret_name).value
-
-        credentials.setdefault("port", _default_port(source_def["source_type_name"]))
-        return credentials
-
-    elif source_def["connection_json"]:
-        conn = json.loads(source_def["connection_json"])
-        conn.setdefault("port", _default_port(source_def["source_type_name"]))
-        return conn
-
-    else:
+    if not source_def.get("connection_json"):
         raise ValueError(
-            f"Zdroj '{source_def['source_name']}' nemá vyplněné "
-            f"ani key_vault_url, ani connection_json."
+            f"Zdroj '{source_def['source_name']}' nemá connection_json "
+            f"(očekává se {{server, port, auth_type}})."
         )
+    conn = json.loads(source_def["connection_json"])
+
+    # Bezpečnostní pojistka – heslo nikdy nesmí být v plain textu v DB
+    if "password" in conn or "pwd" in conn:
+        raise ValueError(
+            f"connection_json zdroje '{source_def['source_name']}' obsahuje "
+            f"password – odstraň a přesuň do Key Vaultu, mapping do "
+            f"key_vault_secrets_json."
+        )
+
+    auth_type = (conn.get("auth_type") or "sql").lower()
+
+    # Windows auth = Trusted Connection, žádné credentials z KV netřeba
+    if auth_type != "windows":
+        if not source_def.get("key_vault_secrets_json"):
+            raise ValueError(
+                f"Zdroj '{source_def['source_name']}' (auth_type='{auth_type}') "
+                f"nemá vyplněný key_vault_secrets_json. Vyplň mapping "
+                f"{{field: secret_name}}, např. "
+                f'{{"username":"...","password":"..."}}.'
+            )
+        secrets_map = json.loads(source_def["key_vault_secrets_json"])
+        kv_url      = source_def.get("key_vault_url")  # None = default z config
+        for field, secret_name in secrets_map.items():
+            conn[field] = get_secret(secret_name, vault_url=kv_url)
+
+    conn.setdefault("port", _default_port(source_def["source_type_name"]))
+    return conn
 
 
 def _default_port(source_type_name: str) -> int:
