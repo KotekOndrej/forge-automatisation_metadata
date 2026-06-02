@@ -6,9 +6,10 @@ from fabric.source_definition import load_source_definition, load_type_mappings,
 from connectors import get_connector
 from generators.metadata.object_generator import ObjectGenerator
 from generators.metadata.column_generator import ColumnGenerator
-# from generators.dbt.model_generator    import DbtModelGenerator
+from generators.dbt.model_generator    import DbtModelGenerator
 from generators.dbt.contract_generator import DbtContractGenerator
-# from generators.dbt.source_generator   import DbtSourceGenerator
+from generators.dbt.source_generator   import DbtSourceGenerator
+from generators.dbt.project_generator  import DbtProjectGenerator
 
 
 # ============================================================
@@ -19,18 +20,20 @@ GENERATOR_MAP = {
     "dbt_model":    ["DbtModelGenerator"],
     "dbt_contract": ["DbtContractGenerator"],
     "dbt_source":   ["DbtSourceGenerator"],
-    "all":          ["ObjectGenerator", "ColumnGenerator", "DbtModelGenerator", "DbtContractGenerator", "DbtSourceGenerator"],
+    "dbt_project":  ["DbtProjectGenerator"],
+    "all":          ["ObjectGenerator", "ColumnGenerator", "DbtContractGenerator", "DbtSourceGenerator", "DbtModelGenerator", "DbtProjectGenerator"],
 }
 
 AVAILABLE_GENERATORS = {
-    "ObjectGenerator":    ObjectGenerator,
-    "ColumnGenerator":    ColumnGenerator,
-    # "DbtModelGenerator":    DbtModelGenerator,
+    "ObjectGenerator":      ObjectGenerator,
+    "ColumnGenerator":      ColumnGenerator,
+    "DbtModelGenerator":    DbtModelGenerator,
     "DbtContractGenerator": DbtContractGenerator,
-    # "DbtSourceGenerator":   DbtSourceGenerator,
+    "DbtSourceGenerator":   DbtSourceGenerator,
+    "DbtProjectGenerator":  DbtProjectGenerator,
 }
 
-DBT_GENERATORS = {"DbtModelGenerator", "DbtContractGenerator", "DbtSourceGenerator"}
+DBT_GENERATORS = {"DbtModelGenerator", "DbtContractGenerator", "DbtSourceGenerator", "DbtProjectGenerator"}
 
 
 # ============================================================
@@ -47,6 +50,8 @@ parser.add_argument("--generators",      type=str, default="metadata",
                     help=f"Generátory k spuštění (default: metadata). Dostupné: {list(GENERATOR_MAP.keys())}")
 parser.add_argument("--commit-message",  type=str, default=None,
                     help="Commit zpráva pro Git push. Pokud není zadána, použije se automatický formát.")
+parser.add_argument("--no-git",          action="store_true",
+                    help="Přeskoč Git pull i push. Generátory zapisují přímo do LOCAL_REPO_PATH z git/config.py.")
 
 args = parser.parse_args()
 
@@ -80,8 +85,9 @@ generator_names = [n for n in generator_names if n in AVAILABLE_GENERATORS]
 for name in unavailable:
     print(f"  ⚠  Generátor '{name}' zatím není implementován, přeskakuji.")
 
-# Zjisti jestli budou spuštěny dbt generátory → potřebujeme Git
-needs_git = any(name in DBT_GENERATORS for name in generator_names)
+# dbt generátory potřebují cestu k repozitáři; pull/push lze přeskočit přes --no-git
+has_dbt_generators = any(name in DBT_GENERATORS for name in generator_names)
+needs_git          = has_dbt_generators and not args.no_git
 
 
 # ============================================================
@@ -99,12 +105,17 @@ print(f"  generátory   : {', '.join(generator_names)}")
 print("─" * 60)
 
 
-# 1. Git pull (pouze pokud běží dbt generátory)
+# 1. Git pull (pouze pokud běží dbt generátory a není --no-git)
 local_repo_path = None
-if needs_git:
-    print("\n[ GIT ] Připravuji repozitář...")
-    from git.devops_client import pull_or_clone
-    local_repo_path = pull_or_clone()
+if has_dbt_generators:
+    if needs_git:
+        print("\n[ GIT ] Připravuji repozitář...")
+        from git.devops_client import pull_or_clone
+        local_repo_path = pull_or_clone()
+    else:
+        from git.config import LOCAL_REPO_PATH
+        local_repo_path = LOCAL_REPO_PATH
+        print(f"\n[ GIT ] Přeskočeno (--no-git). Zapisuji přímo do: {local_repo_path}")
 
 
 # 2. Načtení SourceDefinition

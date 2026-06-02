@@ -1,19 +1,43 @@
+{% set ns = namespace(pk_names=[]) %}
+{% for col in columns %}
+{% if col.constraints and 'primary_key' in col.constraints %}
+{% set ns.pk_names = ns.pk_names + [col.name] %}
+{% endif %}
+{% endfor %}
+{% set composite_pk = ns.pk_names | length > 1 %}
 models:
   - name: {{ model_name }}
     config:
       contract:
         enforced: true
+{% if composite_pk %}
+    constraints:
+      - type: primary_key
+        name: pk_{{ model_name }}
+        columns: [{{ ns.pk_names | join(', ') }}]
+{% endif %}
     columns:
 {% for col in columns %}
-      - name: {{ col.target_column_name }}
-        data_type: {{ col.target_data_type }}
-{% if col.constraints %}
+      - name: {{ col.name }}
+        data_type: {{ col.data_type }}
+{% if composite_pk %}
+{% set col_constraints = col.constraints | reject('equalto', 'primary_key') | list %}
+{% else %}
+{% set col_constraints = col.constraints %}
+{% endif %}
+{% if col_constraints %}
         constraints:
-{% for constraint in col.constraints %}
+{% for constraint in col_constraints %}
           - type: {{ constraint }}
-{% endfor %}
-{% endif %}
-{% if col.column_description %}
-        description: "{{ col.column_description }}"
+{% if constraint == 'primary_key' %}
+            name: pk_{{ model_name }}
 {% endif %}
 {% endfor %}
+{% endif %}
+{% if col.description %}
+        description: "{{ col.description }}"
+{% endif %}
+{% endfor %}
+      - name: log_pipeline_id
+        data_type: varchar(8000)
+        description: "ID pipeline, která řádek naloadovala (přidává ingest do LH_Raw). Musí sedět s model generátorem (LOG_PIPELINE_ID)."

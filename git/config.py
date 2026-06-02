@@ -8,7 +8,7 @@
 REPO_URL = "https://dev.azure.com/1873mattoni/fabric-dwh/_git/fabric-dbt-bronze"
 
 # Lokální cesta kde bude repozitář naklonován
-LOCAL_REPO_PATH = r"D:\DBT\fabric_bronze"
+LOCAL_REPO_PATH = r"D:\DBT\mikulenkat\fabric-dbt-bronze"
 
 # Branch do které se pushuje
 GIT_BRANCH = "main"

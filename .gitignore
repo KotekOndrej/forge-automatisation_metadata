@@ -18,3 +18,4 @@ env/
 fabric/connection.py
 git/config.py
 auth.py
+.claude

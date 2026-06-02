@@ -1,0 +1,11 @@
+-- ═══ AUTO-GENERATED — do not edit above this line ═══
+{{ config(materialized='table') }}
+
+WITH source AS (
+    SELECT
+        << source_columns >>
+    FROM {{ source('<< source_name >>', '<< table_name >>') }}
+)
+-- ═══ CUSTOM CODE — edit below this line ═══
+
+SELECT * FROM source

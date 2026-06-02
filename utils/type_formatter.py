@@ -33,9 +33,27 @@ def format_data_type(data_type: str, max_length, precision, scale) -> str:
 def apply_type_mapping(formatted_type: str, raw_type: str, type_mappings: dict) -> str:
     """
     Aplikuje mapování datových typů z DataTypeMapping.
-    Pokud mapování neexistuje, vrátí formatted_type beze změny.
+
+    Pokud mapování neexistuje → vrátí formatted_type beze změny.
+    Pokud mapování má v sobě '(' (např. 'text' → 'varchar(max)') → full override.
+    Pokud mapování je jen base type (např. 'nvarchar' → 'varchar') →
+        nahradí base type a ZACHOVÁ původní délku/přesnost.
+
+    Příklady:
+        formatted='nvarchar(250)',  mapping nvarchar → varchar       → 'varchar(250)'
+        formatted='decimal(19,2)',  mapping decimal  → numeric       → 'numeric(19,2)'
+        formatted='int',            mapping int      → bigint        → 'bigint'
+        formatted='text',           mapping text     → varchar(max)  → 'varchar(max)' (override)
     """
-    return type_mappings.get(raw_type.lower(), formatted_type)
+    target = type_mappings.get(raw_type.lower())
+    if target is None:
+        return formatted_type
+    if "(" in target:
+        return target  # full override
+    raw_lower = raw_type.lower()
+    if formatted_type.lower().startswith(raw_lower):
+        return target + formatted_type[len(raw_lower):]
+    return target
 
 
 def normalize_name(name: str, is_lowercase: bool) -> str:
