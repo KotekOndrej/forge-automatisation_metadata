@@ -64,13 +64,21 @@ class ColumnGenerator(BaseMetadataGenerator):
                 src_col_names = set(src_cols["column_name"].tolist())
 
                 # Existující sloupce v DB
+                # custom_column_name potřebujeme pro správné určení increment_col
+                # (COALESCE custom, default) – ingest pipeline si z ObjectDefinitions.increment_col
+                # bere effective name pro filtraci dat.
                 cursor.execute("""
-                    SELECT column_id, source_column_name, is_active, is_deleted
+                    SELECT column_id, source_column_name, is_active, is_deleted, custom_column_name
                     FROM [def].[ColumnDefinitions]
                     WHERE object_id = ?
                 """, object_id)
                 existing_rows = {
-                    row[1]: {"column_id": row[0], "is_active": row[2], "is_deleted": row[3]}
+                    row[1]: {
+                        "column_id":          row[0],
+                        "is_active":          row[2],
+                        "is_deleted":         row[3],
+                        "custom_column_name": row[4],
+                    }
                     for row in cursor.fetchall()
                 }
 
@@ -79,12 +87,16 @@ class ColumnGenerator(BaseMetadataGenerator):
 
                 for _, col in src_cols.iterrows():
                     col_name = col["column_name"]
-
-                    if col_name.lower() == INCREMENTAL_COLUMN_NAME:
-                        incremental_col = col_name
-
                     existing = existing_rows.get(col_name)
                     vals     = self._prepare_vals(col)
+
+                    # increment_col = effective name (COALESCE custom, default).
+                    # default je lowercase (z normalize_name), custom může uživatel přejmenovat.
+                    if col_name.lower() == INCREMENTAL_COLUMN_NAME:
+                        incremental_col = (
+                            (existing and existing.get("custom_column_name"))
+                            or vals["default_column_name"]
+                        )
 
                     if existing is None:
                         # INSERT – custom_* zůstávají NULL, vyplní uživatel

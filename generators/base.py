@@ -92,7 +92,13 @@ class BaseDbtGenerator(BaseGenerator):
     """
     Základní třída pro dbt generátory.
     Čtou metadata z Fabric SQL DB a generují soubory.
+
+    Třídní atribut `target` určuje, do kterého dbt projektu generátor
+    zapisuje (klíč v config.shared.DBT_TARGETS). Podtřídy přepisují
+    při potřebě jiného targetu (např. DbtSilverModelGenerator.target = "silver").
     """
+
+    target: str = "bronze"
 
     def __init__(
         self,

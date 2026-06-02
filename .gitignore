@@ -14,8 +14,8 @@ env/
 .vscode/
 .idea/
 
-# Lokální konfigurace – nechceme v Gitu
-fabric/connection.py
-git/config.py
-auth.py
+# Per-developer lokální konfigurace
+config/local.py
+
+# Claude Code
 .claude

@@ -1,0 +1,16 @@
+# ============================================================
+# Per-developer konfigurace – GITIGNORED
+#
+# Setup pro nového vývojáře:
+#   1) Zkopíruj tento soubor: config/local.py.example → config/local.py
+#   2) Uprav LOCAL_REPO_PATHS na své cesty
+#   3) Spusť `az login` jednou (cache drží ~90 dní)
+# ============================================================
+
+# Lokální cesty kam se klonují (s --git) nebo přímo zapisují dbt
+# repozitáře. Klíče musí odpovídat klíčům v config.shared.DBT_TARGETS.
+# Stačí vyplnit cesty pro targety, které reálně používáš.
+LOCAL_REPO_PATHS = {
+    "bronze": r"D:\DBT\YOUR_NAME\fabric-dbt-bronze",
+    # "silver": r"D:\DBT\YOUR_NAME\fabric-dbt-silver",
+}
