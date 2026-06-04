@@ -317,14 +317,109 @@ Pro CLI `--source-id 3 --database L01_Stage --schema Horeca --objects Customer` 
 
 Pokud existuje per-schema bucket I per-DB bucket, Customer skončí v obou (M:N). Pokud to nechceš, drž v BucketInfo jen jednu granularitu pro daný objekt.
 
+### Co uvidíš v konzoli
+
+Generátor vrací různé hlášky podle toho, jak match dopadl. Tady jsou všechny typické scénáře.
+
+**Scénář A — happy path, jeden matching bucket**
+
+CLI: `--objects Customer --generators bucket_mapping`. V DB existuje bucket 7 (`L01_Stage_Horeca`) s kritérii sedícími na CLI.
+
+```
+[ BucketMappingGenerator ] Spouštím...
+  ✓ Customer (object_id=124) → bucket_id [7]  (inserted=1, updated=0)
+```
+
+Čteno: objekt `Customer` má v `def.ObjectDefinitions` `object_id=124`, byl zapsán do bucketu 7, vznikl jeden nový řádek (`inserted=1`), žádný existující řádek se neupdatoval (`updated=0`).
+
+**Scénář B — happy path, víc matching bucketů (M:N)**
+
+Vedle bucketu 7 (per-schema) existuje i bucket 8 (per-DB, `L01_Stage` s `schema=NULL`). Customer matchne oba:
+
+```
+[ BucketMappingGenerator ] Spouštím...
+  ✓ Customer (object_id=124) → bucket_id [7, 8]  (inserted=1, updated=1)
+```
+
+`inserted=1, updated=1` znamená, že v jednom z bucketů Customer už byl (mapping se aktualizoval — refresh `generated_at`, reaktivace pokud byl `active_flag=0`), v druhém ne (vznikl nový řádek). UPSERT logika; tool si nepamatuje, který je který, jen sčítá.
+
+**Scénář C — DEFAULT fallback (žádný explicit match)**
+
+CLI cílí na `L01_Stage / Horeca`, ale žádný bucket nemá tato kritéria vyplněná. Customer padá do bucketu s `bucket_code='DEFAULT'`:
+
+```
+[ BucketMappingGenerator ] Spouštím...
+  ✓ Customer (object_id=124) → bucket_id [1]  (inserted=1, updated=0)  [DEFAULT fallback]
+
+  ℹ  1 objekt(ů) padlo do DEFAULT bucketu.
+     Pro explicit match založ bucket v def.BucketInfo s vyplněnými
+     source_definitions_id / source_database_name / source_schema_name.
+```
+
+Značka `[DEFAULT fallback]` na konci řádku + souhrnný hint za během. Tool **neselhal** — fallback je validní fungovaní. Pokud chceš objekt v specifickém bucketu, založ ho a pusť znovu.
+
+**Scénář D — objekt nenalezen v `def.ObjectDefinitions`**
+
+Pustil jsi `bucket_mapping` pro objekt, který ještě nebyl introspektovaný (nikdy neproběhl `metadata` generátor):
+
+```
+[ BucketMappingGenerator ] Spouštím...
+  ⚠  Customer přeskočen: objekt nenalezen v def.ObjectDefinitions – spusť nejdřív metadata generátor
+```
+
+Tool **neselhal**, jen objekt přeskočil. Generátor pokračuje s dalšími objekty. Fix: pusť napřed `--generators metadata` nebo rovnou `--generators all`.
+
+**Scénář E — žádný match a žádný DEFAULT bucket**
+
+Žádný bucket nematchne kritéria CLI a v DB neexistuje řádek s `bucket_code='DEFAULT'`:
+
+```
+[ BucketMappingGenerator ] Spouštím...
+  ⚠  Customer přeskočen: žádný explicit match a DEFAULT bucket (bucket_code='DEFAULT') v BucketInfo neexistuje
+```
+
+Tool **neselhal**, ale objekt zůstane bez bucketu — ingest pipeline ho nebude umět načíst. Fix: založ buď specifický bucket s kritérii, nebo DEFAULT bucket jako safety net.
+
+**Scénář F — selektor generátor po bucket mappingu**
+
+`--generators dbt_selectors` (nebo `all`) po bucket mappingu vyrobí `selectors.yml`:
+
+```
+[ DbtBronzeSelectorsGenerator ] Spouštím...
+  ✓ D:\DBT\mikulenkat\fabric-dbt-bronze\selectors.yml
+     2 selector(ů), 2 modelů celkem
+     - bucket_7: L01_Stage_Horeca (S3_L01_STAGE_HORECA) (1 model)
+     - bucket_8: L01_Stage (S3_L01_STAGE) (1 model)
+```
+
+Pro každý bucket s aktivními raw řádky v BucketMappingu jeden entry v `selectors.yml`, jméno selectoru = `bucket_<id>`. `selectors.yml` se vždy plně přepíše — aktuální stav DB je source of truth.
+
+### Edge cases a časté situace
+
+| Situace | Co se stane / co s tím |
+|---|---|
+| **Změnil jsi kritéria bucketu** | Staré mappingy zůstávají, generator je nezná. Smaž osiřelé řádky ručně (`DELETE FROM load.BucketMapping WHERE bucket_id=… AND object_id=…`). |
+| **Chceš zrušit bucket** | Místo `DELETE` použij `active_flag=0`. Tool ho přestane matchovat, historie zůstane, FK constraints nepadají. |
+| **`inserted=X, updated=Y` v outputu** | UPSERT counter. `updated` = řádek už existoval (refresh timestampu, reaktivace). `inserted` = nový. |
+| **Řádek v BucketMappingu má `active_flag=0`** | Další běh ho **automaticky reaktivuje**. Pro permanentní deaktivaci na ten objekt generator nepouštěj. |
+| **Objekt v ObjectDefinitions má `active_flag=0`** | Generator to ignoruje — mapping vznikne. Aktivita objektu je signál pro **ingest pipeline**, ne pro mapping. |
+| **Argparse otravuje u `dbt_selectors`** | `--source-id/--database/--schema/--objects` musíš zadat, ale generator je ignoruje (čte celou BucketMapping). Dej tam cokoliv. |
+| **Cross-cutting bucket bez raw (jen modely)** | Vlož řádek ručně s `object_type_id=MODEL` a `dbt_node_unique_id`. Quick win selektor je neuvidí, dorazí to s budoucím silver/gold generátorem. |
+
+### Pracovní recepty (bash)
+
 ```bash
 # Jen bucket mapping (po metadata generátoru)
-python main.py --source-id 3 --database L01_Stage --schema sap \
-    --objects Material,Customer --generators bucket_mapping
+python main.py --source-id 3 --database L01_Stage --schema Horeca \
+    --objects Customer --generators bucket_mapping
 
-# Plný řetězec: metadata + dbt + bucket mapping + selectors.yml, push do bronze
-python main.py --source-id 3 --database L01_Stage --schema sap \
-    --objects Material,Customer --generators all --git bronze
+# Bucket mapping + selectors.yml lokálně (bez gitu)
+python main.py --source-id 3 --database L01_Stage --schema Horeca \
+    --objects Customer --generators bucket_mapping,dbt_selectors
+
+# Plný řetězec: metadata + dbt artefakty + bucket mapping + selectors.yml, push do bronze
+python main.py --source-id 3 --database L01_Stage --schema Horeca \
+    --objects Customer --generators all --git bronze
 ```
 
 ---
