@@ -7,34 +7,48 @@ from connectors import get_connector
 from config import get_target_config
 from generators.metadata.object_generator import ObjectGenerator
 from generators.metadata.column_generator import ColumnGenerator
-from generators.dbt.model_generator    import DbtModelGenerator
-from generators.dbt.contract_generator import DbtContractGenerator
-from generators.dbt.source_generator   import DbtSourceGenerator
-from generators.dbt.project_generator  import DbtProjectGenerator
+from generators.dbt.model_generator     import DbtModelGenerator
+from generators.dbt.contract_generator  import DbtContractGenerator
+from generators.dbt.source_generator    import DbtSourceGenerator
+from generators.dbt.project_generator   import DbtProjectGenerator
+from generators.dbt.selectors_generator import DbtBronzeSelectorsGenerator
+from generators.bucket.mapping_generator import BucketMappingGenerator
 
 
 # ============================================================
 # Registr generátorů
 # ============================================================
 GENERATOR_MAP = {
-    "metadata":     ["ObjectGenerator", "ColumnGenerator"],
-    "dbt_model":    ["DbtModelGenerator"],
-    "dbt_contract": ["DbtContractGenerator"],
-    "dbt_source":   ["DbtSourceGenerator"],
-    "dbt_project":  ["DbtProjectGenerator"],
-    "all":          ["ObjectGenerator", "ColumnGenerator", "DbtContractGenerator", "DbtSourceGenerator", "DbtModelGenerator", "DbtProjectGenerator"],
+    "metadata":       ["ObjectGenerator", "ColumnGenerator"],
+    "dbt_model":      ["DbtModelGenerator"],
+    "dbt_contract":   ["DbtContractGenerator"],
+    "dbt_source":     ["DbtSourceGenerator"],
+    "dbt_project":    ["DbtProjectGenerator"],
+    "bucket_mapping": ["BucketMappingGenerator"],
+    "dbt_selectors":  ["DbtBronzeSelectorsGenerator"],
+    "all":            [
+        "ObjectGenerator", "ColumnGenerator",
+        "BucketMappingGenerator",
+        "DbtContractGenerator", "DbtSourceGenerator", "DbtModelGenerator", "DbtProjectGenerator",
+        "DbtBronzeSelectorsGenerator",
+    ],
 }
 
 AVAILABLE_GENERATORS = {
-    "ObjectGenerator":      ObjectGenerator,
-    "ColumnGenerator":      ColumnGenerator,
-    "DbtModelGenerator":    DbtModelGenerator,
-    "DbtContractGenerator": DbtContractGenerator,
-    "DbtSourceGenerator":   DbtSourceGenerator,
-    "DbtProjectGenerator":  DbtProjectGenerator,
+    "ObjectGenerator":             ObjectGenerator,
+    "ColumnGenerator":             ColumnGenerator,
+    "DbtModelGenerator":           DbtModelGenerator,
+    "DbtContractGenerator":        DbtContractGenerator,
+    "DbtSourceGenerator":          DbtSourceGenerator,
+    "DbtProjectGenerator":         DbtProjectGenerator,
+    "DbtBronzeSelectorsGenerator": DbtBronzeSelectorsGenerator,
+    "BucketMappingGenerator":      BucketMappingGenerator,
 }
 
-DBT_GENERATORS = {"DbtModelGenerator", "DbtContractGenerator", "DbtSourceGenerator", "DbtProjectGenerator"}
+DBT_GENERATORS = {
+    "DbtModelGenerator", "DbtContractGenerator", "DbtSourceGenerator",
+    "DbtProjectGenerator", "DbtBronzeSelectorsGenerator",
+}
 
 
 # ============================================================
@@ -203,6 +217,9 @@ for name in generator_names:
         object_generator = g
     elif name == "ColumnGenerator":
         g = cls(**metadata_kwargs, df_objects=None)
+    elif name == "BucketMappingGenerator":
+        # Píše do Fabric SQL DB (load.BucketMapping), žádný dbt target, žádný output_path.
+        g = cls(**dbt_kwargs_base)
     else:
         output_path = target_configs[cls.target]["local_path"]
         g = cls(**dbt_kwargs_base, output_path=output_path)
