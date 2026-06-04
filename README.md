@@ -143,7 +143,11 @@ Každý dbt generátor má fixní target přes class atribut `target`:
 | `DbtModelGenerator` | `bronze` |
 | `DbtSourceGenerator` | `bronze` |
 | `DbtProjectGenerator` | `bronze` |
+| `DbtBronzeSelectorsGenerator` | `bronze` |
 | `DbtSilverModelGenerator` *(v budoucnu)* | `silver` |
+
+`BucketMappingGenerator` zapisuje do `load.BucketMapping` ve Fabric SQL DB,
+nemá `target` a `--git` se ho netýká.
 
 Framework si automaticky podle vybraných generátorů vytáhne potřebné targety
 a vyrobí pull/push per unique target. Žádný `--target` CLI flag.
@@ -166,7 +170,9 @@ a vyrobí pull/push per unique target. Žádný `--target` CLI flag.
 | `dbt_model` | DbtModelGenerator |
 | `dbt_source` | DbtSourceGenerator |
 | `dbt_project` | DbtProjectGenerator |
-| `all` | Všechno v pořadí |
+| `bucket_mapping` | BucketMappingGenerator (píše do `load.BucketMapping`) |
+| `dbt_selectors` | DbtBronzeSelectorsGenerator (generuje `selectors.yml` z BucketMapping) |
+| `all` | Všechno v pořadí (vč. bucket_mapping a dbt_selectors) |
 
 ---
 
@@ -200,6 +206,126 @@ Metadata sloupců.
 
 ### `def.DataTypeMapping`
 Mapování datových typů per SourceType.
+
+### `def.ObjectType`
+Lookup tabulka pro `object_type_id` v `load.BucketMapping`.
+Generátory ji čtou dynamicky (žádné hardcoded ID v kódu).
+
+| object_type_label | Co to fyzicky je | Kde leží |
+|---|---|---|
+| `TABLE` | Raw tabulka v Lakehouse `LH_Raw` | Fabric Lakehouse |
+| `MODEL` | dbt model (staging/intermediate/mart) | dbt projekt (bronze/silver/gold) |
+| `SCHEMATIC MODEL` | Power BI semantic model | Power BI workspace (quick win zatím nepoužívá) |
+
+### `def.BucketInfo`
+Registr bucketů – jednotka exekuce S2R/R2B. Jeden bucket = jeden Fabric pipeline
+schedule = jedna sada objektů, která se v daném okamžiku načítá/transformuje.
+
+| Sloupec | Kdo plní | Popis |
+|---|---|---|
+| `bucket_id` | DB | Autoinkrement, hlavní identifikátor (číslo, používá se i ve jménu dbt selectoru). |
+| `bucket_label` | uživatel | Čitelný název pro lidi. |
+| `bucket_code` | uživatel | Stabilní kód (UNIQUE, např. `S3_L01_STAGE_SAP`). `DEFAULT` má speciální sémantiku – fallback bucket. |
+| `source_definitions_id` | uživatel | NULL = bucket není vázaný na konkrétní zdroj. Plnit pro běžné per-source buckety. |
+| `source_database_name` | uživatel | NULL = celý zdroj. Vyplnit pro bucket vázaný na konkrétní DB. |
+| `source_schema_name` | uživatel | NULL = celá DB. Vyplnit pro per-schema bucket. |
+| `dbt_project` | uživatel | Volitelný popis dbt projektu, kam selector půjde. Quick win to ignoruje. |
+| `failure_policy`, `max_failure_pct`, `delivery_deadline`, `priority`, `composite_pipeline_id`, `maintenance_flag` | uživatel | Pro budoucí orchestraci. Quick win to nepoužívá. |
+| `active_flag` | uživatel | 0 = bucket je ignorován matchingem. |
+
+Konvence: jeden bucket pokrývá víc layerů současně (raw + bronze + případně silver/gold).
+Mapping na konkrétní objekty je v `load.BucketMapping`.
+
+### `def.BucketDependency`, `def.BucketSchedule`
+Definovány, ale quick win je nepoužívá. Zůstanou pro budoucí orchestraci
+(Airflow / Fabric pipeline DAG).
+
+### `load.BucketMapping`
+Mapping raw objektů na buckety (M:N) – **primárně pro S2R ingest pipeline**.
+Plně regenerovaný `BucketMappingGenerator`em pro objekty zpracované v aktuálním běhu.
+
+Quick win vyplňuje **jen raw řádky** (`object_type='TABLE'`, `target_layer='raw'`).
+dbt modely se v této tabulce neukládají – `DbtBronzeSelectorsGenerator` si jména
+modelů odvozuje join s `def.ObjectDefinitions` podle naming convention
+sdílené s `DbtModelGenerator` (`stg_{table}_{db}_{schema}`).
+
+Sloupec `dbt_node_unique_id` zůstává v tabulce nullable – uchován pro budoucí
+ruční zápisy cross-cutting bucketů (např. bucket pokrývající jen vybrané
+silver/gold modely bez napojení na raw objekt).
+
+| Sloupec | Popis |
+|---|---|
+| `bucket_id` | FK na `def.BucketInfo` |
+| `object_type_id` | FK na `def.ObjectType`. Quick win plní vždy `TABLE`. |
+| `object_id` | FK na `def.ObjectDefinitions.object_id` (raw objekt). |
+| `dbt_node_unique_id` | Generator nevyplňuje (NULL). Sloupec ponechán pro budoucí ruční zápisy modelových bucketů. |
+| `target_layer` | Generator píše vždy `'raw'`. Sloupec ponechán pro budoucí explicit cross-layer zápisy. |
+| `active_flag` | 0 = řádek je ignorován selektor generátorem |
+| `generated_from` | Generator ho NEVYPLŇUJE (NULL) kvůli `CK_BucketMapping_generated_from` constraintu. Pokud chceš auditovat, přidej `'BucketMappingGenerator'` do whitelistu constraintu nebo ho dropni. |
+| `generated_at` | Audit – `SYSUTCDATETIME()` při INSERT i UPDATE (UPSERT). |
+
+**Unique constraint:** `UQ_BucketMapping(bucket_id, object_id)` – jeden objekt
+může být v různých bucketech (M:N), ale v rámci jednoho bucketu jednou.
+
+---
+
+## Buckety – workflow
+
+1. **Založit bucket(y)** v `def.BucketInfo` ručně (SQL INSERT) – uveď `bucket_code`,
+   `source_definitions_id`, případně `source_database_name`, `source_schema_name`.
+2. **Spustit `bucket_mapping` generátor** – tool podle kritérií v BucketInfo
+   přiřadí každý objekt do matching bucketu/ů a zapíše do `load.BucketMapping`
+   **jeden raw řádek** per (bucket × object) s `object_type='TABLE'` a `target_layer='raw'`.
+   Tahle tabulka řídí S2R ingest pipeline ve Fabricu.
+3. **Spustit `dbt_selectors` generátor** – přečte raw řádky z BucketMapping,
+   joinem s `def.ObjectDefinitions` odvodí jména bronze modelů
+   (`stg_{table}_{db}_{schema}`) a vyrobí `selectors.yml` v rootu bronze repa.
+   Pipeline ve Fabricu pak volá `dbt run --selector bucket_<id>`.
+
+### Naming konvence pro buckety
+
+| Granularita | `bucket_label` | `bucket_code` | Vyplněná kritéria |
+|---|---|---|---|
+| **Per-database** | `<db>` (např. `L10_Core`) | `S{source_id}_<DB>` (např. `S3_L10_CORE`) | `source_id` + `database_name` |
+| **Per-schema** | `<db>_<schema>` (např. `L01_Stage_Horeca`) | `S{source_id}_<DB>_<SCHEMA>` (např. `S3_L01_STAGE_HORECA`) | `source_id` + `database_name` + `schema_name` |
+| **Per-source** | `<source_short>` (např. `DWHPROD`) | `S{source_id}` (např. `S3`) | jen `source_id` |
+| **DEFAULT fallback** | `DEFAULT` | `DEFAULT` | nic (všechno NULL) |
+
+Detaily (SLA, popis, owner) jdou do `description`. Tím `bucket_label` zůstává
+krátký a `bucket_code` predikovatelný napříč zdroji.
+
+### Matching algoritmus
+
+Generator pro každý objekt sestaví trojici `(source_id, db, schema)` z CLI argumentů a v `def.BucketInfo` najde aktivní buckety, kde:
+
+- `bucket_code <> 'DEFAULT'` (DEFAULT se řeší až jako fallback),
+- **alespoň jedno** z `source_definitions_id` / `source_database_name` / `source_schema_name` je NOT NULL (jinak by se bucket "matchoval na všechno"),
+- a každé NOT NULL kritérium sedí na aktuální trojici. `NULL` v kritériu = wildcard pro daný rozměr.
+
+**Všechny** matchnuté buckety dostanou raw řádek (M:N). Pokud query vrátí 0, generator použije bucket s `bucket_code='DEFAULT'`. Bez DEFAULT bucketu se objekt přeskočí s varováním.
+
+### Příklad matchingu
+
+Pro CLI `--source-id 3 --database L01_Stage --schema Horeca --objects Customer` a tyto buckety v DB:
+
+| Bucket | source_id | db | schema | Vyhodnocení |
+|---|---|---|---|---|
+| `DEFAULT` | NULL | NULL | NULL | vyloučen (bucket_code='DEFAULT') |
+| `L10_Core` | 3 | `L10_Core` | NULL | source_id sedí, ale db `L10_Core` ≠ `L01_Stage` → **ne** |
+| `L01_Stage_Horeca` | 3 | `L01_Stage` | `Horeca` | všechno sedí → **ano** |
+| `L01_Stage` (hypotetický per-DB) | 3 | `L01_Stage` | NULL | source_id sedí, db sedí, schema NULL = wildcard → **ano** |
+
+Pokud existuje per-schema bucket I per-DB bucket, Customer skončí v obou (M:N). Pokud to nechceš, drž v BucketInfo jen jednu granularitu pro daný objekt.
+
+```bash
+# Jen bucket mapping (po metadata generátoru)
+python main.py --source-id 3 --database L01_Stage --schema sap \
+    --objects Material,Customer --generators bucket_mapping
+
+# Plný řetězec: metadata + dbt + bucket mapping + selectors.yml, push do bronze
+python main.py --source-id 3 --database L01_Stage --schema sap \
+    --objects Material,Customer --generators all --git bronze
+```
 
 ---
 

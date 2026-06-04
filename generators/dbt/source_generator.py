@@ -29,14 +29,25 @@ class DbtSourceGenerator(BaseDbtGenerator):
         # Ověření existence + sběr table names.
         # Používáme target_table_name (lowercased, sedí na Lakehouse), ne source_table_name
         # (ten nese původní case ze zdrojové DB a může se rozcházet s tím co je v LH_Raw).
+        # Objekty bez sloupců v def.ColumnDefinitions se přeskakují – jejich raw tabulka
+        # buď v LH_Raw neexistuje, nebo nebyla introspektovaná. Zápis do _sources.yml by
+        # vytvořil fantom source bez modelu, který by ho referencoval.
         results, table_names = {}, []
         for obj_name in self.object_list:
             try:
-                obj_dict, _ = self._load_metadata(obj_name)
-                table_names.append(obj_dict["target_table_name"])
+                obj_dict, cols_df = self._load_metadata(obj_name)
             except ValueError as e:
                 print(f"  ⚠  {e}")
                 results[obj_name] = {"status": "skipped", "reason": str(e)}
+                continue
+
+            if cols_df.empty:
+                msg = "žádné sloupce v ColumnDefinitions – source se negeneruje"
+                print(f"  ⚠  {obj_name}: {msg}")
+                results[obj_name] = {"status": "skipped", "reason": msg}
+                continue
+
+            table_names.append(obj_dict["target_table_name"])
 
         if not table_names:
             return results

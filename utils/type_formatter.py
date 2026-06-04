@@ -59,3 +59,13 @@ def apply_type_mapping(formatted_type: str, raw_type: str, type_mappings: dict) 
 def normalize_name(name: str, is_lowercase: bool) -> str:
     """Normalizuje název objektu/sloupce podle příznaku is_lowercase."""
     return name.lower() if is_lowercase else name
+
+
+def normalize_object_type(obj_type: str) -> str:
+    """
+    Normalizuje hodnotu z INFORMATION_SCHEMA.TABLES.TABLE_TYPE na snake_case.
+    Konvence v rámci frameworku: 'base_table', 'view' (ne 'BASE TABLE' / 'VIEW').
+    """
+    if not obj_type:
+        return obj_type
+    return obj_type.strip().lower().replace(" ", "_")

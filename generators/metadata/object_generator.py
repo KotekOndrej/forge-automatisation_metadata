@@ -1,7 +1,7 @@
 import pandas as pd
 from generators.base import BaseMetadataGenerator
 from fabric.connection import get_fabric_connection
-from utils.type_formatter import normalize_name
+from utils.type_formatter import normalize_name, normalize_object_type
 
 
 class ObjectGenerator(BaseMetadataGenerator):
@@ -29,6 +29,8 @@ class ObjectGenerator(BaseMetadataGenerator):
 
             for _, obj_row in df_objects.iterrows():
                 obj_name        = obj_row["object_name"]
+                # INFORMATION_SCHEMA vrací 'BASE TABLE' / 'VIEW'; konvence frameworku je snake_case
+                obj_type        = normalize_object_type(obj_row["object_type"])   # → 'base_table' / 'view'
                 stored_obj_name = normalize_name(obj_name, self.is_lowercase)
 
                 cursor.execute("""
@@ -47,6 +49,13 @@ class ObjectGenerator(BaseMetadataGenerator):
                 existing = cursor.fetchone()
 
                 if existing:
+                    # object_type může mít existující řádek NULL (legacy) nebo zastaralý.
+                    # Udržujeme čerstvé – ingest a model_generator z toho odvozují materializaci.
+                    cursor.execute("""
+                        UPDATE [def].[ObjectDefinitions]
+                        SET object_type = ?
+                        WHERE object_id = ?
+                    """, obj_type, existing[0])
                     results[obj_name] = "exists"
                 else:
                     cursor.execute("""
@@ -59,8 +68,9 @@ class ObjectGenerator(BaseMetadataGenerator):
                             target_table_name,
                             layers_id,
                             write_mode,
-                            active_flag
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            active_flag,
+                            object_type
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                         self.source_def["source_definitions_id"],
                         self.database_name.lower(),
@@ -71,6 +81,7 @@ class ObjectGenerator(BaseMetadataGenerator):
                         1,
                         "full",
                         1,
+                        obj_type,
                     )
                     results[obj_name] = "inserted"
 
