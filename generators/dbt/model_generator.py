@@ -84,6 +84,13 @@ class DbtModelGenerator(BaseDbtGenerator):
             table_name    = obj_dict["target_table_name"]
             write_mode    = obj_dict.get("write_mode") or "full"
 
+            # dbt materializace ≠ ingest write_mode.
+            # 'view' objekty mají write_mode='increment' (kvůli ingestu), ale v dbt musí být
+            # materialized='table' (views nemají PK pro MERGE). Override pro template lookup.
+            # object_type je v def.ObjectDefinitions snake_case ('view' / 'base_table').
+            obj_type             = (obj_dict.get("object_type") or "").lower()
+            dbt_template_mode    = "full" if obj_type == "view" else write_mode
+
             if cols_df.empty or "is_primary_key" not in cols_df.columns:
                 print(f"  ⚠  {obj_name} nemá záznamy v ColumnDefinitions – spusť nejdřív metadata generátor.")
                 results[obj_name] = {"status": "skipped", "reason": "žádné sloupce v ColumnDefinitions"}
@@ -91,19 +98,17 @@ class DbtModelGenerator(BaseDbtGenerator):
 
             # Explicitní seznam sloupců.
             # Fabric Lakehouse SQL endpoint je case-sensitive a ingest sloupce lowercasuje
-            # (Entity_Id z on-prem → entity_id v LH_Raw). V SELECT FROM raw tedy musíme
-            # použít default_column_name (lowercase verze source_column_name), ne source_column_name.
-            # Alias na custom_column_name se generuje jen pokud došlo k přejmenování.
+            # (Entity_Id z on-prem → entity_id v LH_Raw). V SELECT FROM raw používáme
+            # default_column_name (lowercase verze source_column_name) pro [bracketed] název.
+            # Alias se generuje VŽDY (i když raw_col == effective) – defensive style,
+            # explicitní lowercase output bez ohledu na případnou case anomálii ve zdroji.
             source_exprs = []
             for _, col in cols_df.iterrows():
                 raw_col   = col["default_column_name"]                  # co je v LH_Raw (lowercase)
                 effective = col["custom_column_name"] or raw_col        # co jde do bronze
-                if effective == raw_col:
-                    source_exprs.append(f"[{raw_col}]")
-                else:
-                    source_exprs.append(f"[{raw_col}] AS {effective}")
+                source_exprs.append(f"[{raw_col}] AS {effective}")
             # log_pipeline_id přidán ručně jako poslední (není v ColumnDefinitions), passthrough z raw.
-            source_exprs.append(LOG_PIPELINE_ID)
+            source_exprs.append(f"{LOG_PIPELINE_ID} AS {LOG_PIPELINE_ID}")
             source_columns = (",\n" + _COL_INDENT).join(source_exprs)
 
             # PK sloupce → unique_key pro merge.
@@ -116,7 +121,7 @@ class DbtModelGenerator(BaseDbtGenerator):
             output_dir.mkdir(parents=True, exist_ok=True)
             output_file = output_dir / f"{model_name}.sql"
 
-            template      = _get_template(env, source_id, write_mode)
+            template      = _get_template(env, source_id, dbt_template_mode)
             rendered_full = template.render(
                 source_name    = source_name,
                 table_name     = table_name,
@@ -129,11 +134,13 @@ class DbtModelGenerator(BaseDbtGenerator):
             output_file.write_text(content, encoding="utf-8")
 
             results[obj_name] = {
-                "status":       "generated",
-                "model_name":   model_name,
-                "path":         str(output_file),
-                "write_mode":   write_mode,
-                "custom_saved": custom_preserved,
+                "status":         "generated",
+                "model_name":     model_name,
+                "path":           str(output_file),
+                "write_mode":     write_mode,           # ingest write_mode z def
+                "dbt_mode":       dbt_template_mode,    # mode použitý pro template (override pro VIEW)
+                "obj_type":       obj_type,
+                "custom_saved":   custom_preserved,
             }
 
         return results
@@ -143,9 +150,15 @@ class DbtModelGenerator(BaseDbtGenerator):
             if info["status"] == "skipped":
                 print(f"  ⚠  {obj_name} přeskočen: {info['reason']}")
             else:
-                mode_label   = "↑ increment" if info["write_mode"] == "increment" else "⊞ full"
+                materialization = "incremental" if info["dbt_mode"] == "increment" else "table"
+                mode_glyph      = "↑" if materialization == "incremental" else "⊞"
+                # view override: write_mode='increment' v def, ale dbt mode='full' (table)
+                if info["obj_type"] == "view" and info["write_mode"] == "increment":
+                    note = " [view – ingest=increment, dbt=table]"
+                else:
+                    note = ""
                 custom_label = " [custom code zachován]" if info["custom_saved"] else ""
-                print(f"  ✓ {info['model_name']}  {mode_label}{custom_label}")
+                print(f"  ✓ {info['model_name']}  {mode_glyph} {materialization}{note}{custom_label}")
                 print(f"     → {info['path']}")
 
 

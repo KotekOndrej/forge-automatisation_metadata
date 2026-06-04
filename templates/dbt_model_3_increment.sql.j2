@@ -1,27 +1,23 @@
-{%- set max_pipeline_id = 0 -%}
-{%- if execute and is_incremental() -%}
-  {%- set _query -%}
-    SELECT COALESCE(MAX(CAST(log_pipeline_id AS INT)), 0) AS max_pipeline_id FROM {{ this }}
-  {%- endset -%}
-  {%- set _result = run_query(_query) -%}
-  {%- if _result and _result.columns -%}
-    {%- set max_pipeline_id = _result.columns[0].values()[0] -%}
-  {%- endif -%}
-{%- endif %}
 -- ═══ AUTO-GENERATED — do not edit above this line ═══
 {{ config(materialized='incremental', incremental_strategy='merge', unique_key=<< unique_key >>, on_schema_change='append_new_columns') }}
 
-WITH source AS (
+WITH raw_data AS (
     SELECT
         << source_columns >>
     FROM {{ source('<< source_name >>', '<< table_name >>') }}
     {% if is_incremental() %}
-    WHERE CAST(log_pipeline_id AS INT) > {{ max_pipeline_id }}
+    WHERE CAST(log_pipeline_id AS INT) > {{ get_max_log_pipeline_id() }}
     {% endif %}
 ),
 
+raw_max AS (
+    SELECT MAX(CAST(log_pipeline_id AS INT)) AS max_pid FROM raw_data
+),
+
 base AS (
-    SELECT * FROM source
+    SELECT r.*
+    FROM raw_data r
+    INNER JOIN raw_max m ON CAST(r.log_pipeline_id AS INT) = m.max_pid
 )
 -- ═══ CUSTOM CODE — edit below this line ═══
 

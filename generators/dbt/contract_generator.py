@@ -37,6 +37,15 @@ class DbtContractGenerator(BaseDbtGenerator):
                 results[obj_name] = {"status": "skipped", "reason": str(e)}
                 continue
 
+            # Objekt existuje v def, ale nemá žádné sloupce – nemá smysl generovat contract
+            # (typicky stale řádek v ObjectDefinitions po smazaném/přejmenovaném zdroji,
+            # nebo objekt nenalezený v source DB v aktuálním běhu)
+            if cols_df.empty:
+                msg = "žádné sloupce v ColumnDefinitions – contract se negeneruje"
+                print(f"  ⚠  {obj_name}: {msg}")
+                results[obj_name] = {"status": "skipped", "reason": msg}
+                continue
+
             source_short = self.source_def["short_name"].lower()
             db           = self.database_name.lower()
             schema       = self.schema_name.lower()

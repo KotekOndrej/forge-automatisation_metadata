@@ -2,7 +2,7 @@ import pandas as pd
 from generators.base import BaseMetadataGenerator
 from fabric.connection import get_fabric_connection
 from utils.type_formatter import (
-    normalize_name, format_data_type, apply_type_mapping, is_empty
+    normalize_name, normalize_object_type, format_data_type, apply_type_mapping, is_empty
 )
 
 INCREMENTAL_COLUMN_NAME = "valid_from"
@@ -38,6 +38,8 @@ class ColumnGenerator(BaseMetadataGenerator):
 
             for _, obj_row in self.df_objects.iterrows():
                 obj_name        = obj_row["object_name"]
+                # Snake_case konvence napříč frameworkem: 'view' / 'base_table'
+                obj_type        = normalize_object_type(obj_row["object_type"])
                 stored_obj_name = normalize_name(obj_name, self.is_lowercase)
 
                 # Načti object_id
@@ -162,7 +164,10 @@ class ColumnGenerator(BaseMetadataGenerator):
                         """, existing["column_id"])
                         stats["deleted"].append(col_name)
 
-                # Inkrementální sloupec → aktualizuj ObjectDefinitions
+                # Inkrementální sloupec → aktualizuj ObjectDefinitions.
+                # write_mode='increment' platí i pro VIEW – ingest pipeline ho takhle potřebuje
+                # (loaduje delta podle valid_from). Materializaci v dbt řeší model_generator
+                # (pro VIEW vždy 'table' bez ohledu na write_mode).
                 if incremental_col:
                     cursor.execute("""
                         UPDATE [def].[ObjectDefinitions]
@@ -172,6 +177,13 @@ class ColumnGenerator(BaseMetadataGenerator):
                         WHERE object_id = ?
                     """, incremental_col, object_id)
 
+                # Načti finální write_mode z DB pro výpis
+                cursor.execute(
+                    "SELECT write_mode FROM [def].[ObjectDefinitions] WHERE object_id = ?",
+                    object_id,
+                )
+                stats["write_mode"]      = cursor.fetchone()[0]
+                stats["obj_type"]        = obj_type
                 stats["incremental_col"] = incremental_col
                 results[obj_name]        = stats
 
@@ -184,21 +196,31 @@ class ColumnGenerator(BaseMetadataGenerator):
         for obj_name, stats in results.items():
             obj_cols = self.df_columns[self.df_columns["object_name"] == obj_name]
             has_pk   = obj_cols["is_primary_key"].any()
-            obj_type = self.df_objects[self.df_objects["object_name"] == obj_name]["object_type"].values[0]
+            obj_type = stats["obj_type"]   # už normalizovaný snake_case ('view' / 'base_table')
 
             print(f"\n  ┌─ {obj_name}  [{obj_type}]")
             print(f"  │  ✓ Nově vloženo   : {len(stats['inserted'])}")
             print(f"  │  ↺ Aktualizováno  : {len(stats['updated'])}")
 
             if not has_pk:
-                if obj_type == "VIEW":
-                    print(f"  │  ⚠  VIEW – PK není definován, lze doplnit ručně v ColumnDefinitions")
+                if obj_type == "view":
+                    print(f"  │  ⚠  view – PK není definován, lze doplnit ručně v ColumnDefinitions")
                 else:
                     print(f"  │  ⚠  Tabulka nemá PK – zkontrolujte zdroj nebo doplňte ručně")
 
             if stats["incremental_col"]:
                 print(f"  │  ⟳ Inkrementální sloupec: {stats['incremental_col']}")
-                print(f"  │    → write_mode nastaven na 'increment'")
+
+            # write_mode = pokyn pro ingest pipeline (full snapshot vs delta load)
+            # materializace = co dbt vygeneruje (table vs incremental)
+            # Pro view se materializace vždy override'uje na 'table' (PK chybí → MERGE selže)
+            write_mode      = stats["write_mode"]
+            is_view         = obj_type == "view"
+            materialization = "table" if is_view else ("incremental" if write_mode == "increment" else "table")
+            mode_glyph      = "⊞" if materialization == "table" else "↑"
+            print(f"  │  ⤵ write_mode (ingest)    : {write_mode}")
+            print(f"  │  {mode_glyph} materializace (dbt)    : {materialization}"
+                  + ("  ← view override (table místo incremental)" if is_view and write_mode == "increment" else ""))
 
             if stats["deleted"]:
                 print(f"  │  ✗ Smazáno ze zdroje (is_deleted=1):")
