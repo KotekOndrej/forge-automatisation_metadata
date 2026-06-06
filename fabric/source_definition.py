@@ -47,10 +47,12 @@ def load_source_definition(source_id: int = None, source_name: str = None) -> di
 def load_type_mappings(source_type_id: int) -> dict:
     """
     Načte záznamy z def.DataTypeMapping.
-    Vrací dict: { source_data_type: target_data_type }
+    Vrací dict: { source_data_type: {"target": target_data_type, "use_precision": int} }
+    use_precision=1 → zachovat délku/přesnost ze zdroje (default)
+    use_precision=0 → použít jen cílový typ bez přesnosti (např. int → bigint, ne bigint(10,0))
     """
     query = f"""
-        SELECT source_data_type, target_data_type
+        SELECT source_data_type, target_data_type, use_precision
         FROM [def].[DataTypeMapping]
         WHERE source_type_id = {source_type_id}
     """
@@ -58,7 +60,10 @@ def load_type_mappings(source_type_id: int) -> dict:
     try:
         cursor = conn.cursor()
         cursor.execute(query)
-        return {row[0].lower(): row[1] for row in cursor.fetchall()}
+        return {
+            row[0].lower(): {"target": row[1], "use_precision": int(row[2])}
+            for row in cursor.fetchall()
+        }
     finally:
         conn.close()
 
