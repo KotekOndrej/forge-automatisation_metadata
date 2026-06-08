@@ -3,21 +3,22 @@
 
 WITH raw_data AS (
     SELECT
-        << source_columns >>
+        << source_columns >>,
+        log_pipeline_id as log_pipeline_id
     FROM {{ source('<< source_name >>', '<< table_name >>') }}
     {% if is_incremental() %}
-    WHERE CAST(log_pipeline_id AS INT) > {{ get_max_log_pipeline_id() }}
+    WHERE log_pipeline_id > {{ get_max_log_pipeline_id() }}
     {% endif %}
 ),
 
 raw_max AS (
-    SELECT MAX(CAST(log_pipeline_id AS INT)) AS max_pid FROM raw_data
+    SELECT MAX(log_pipeline_id) AS max_pid FROM raw_data
 ),
 
 base AS (
     SELECT r.*
     FROM raw_data r
-    INNER JOIN raw_max m ON CAST(r.log_pipeline_id AS INT) = m.max_pid
+    INNER JOIN raw_max m ON r.log_pipeline_id = m.max_pid
 )
 -- ═══ CUSTOM CODE — edit below this line ═══
 

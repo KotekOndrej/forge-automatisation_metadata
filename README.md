@@ -56,6 +56,7 @@ Závislosti:
 - ODBC Driver 18 for SQL Server
 - `git` nainstalovaný a dostupný v PATH
 - Azure CLI (`az`)
+- Přístup do Key Vaultu `prd-fabric-kfqj-kv-1` (role *Key Vault Secrets User* nebo vyšší) — bez něj framework nepřečte credentials zdrojových DB
 
 ### 2. Lokální konfigurace
 ```bash
@@ -545,6 +546,29 @@ Model šablony **musí** obsahovat řádek:
    }
    ```
 3. Přidej mapování do `def.DataTypeMapping` pro nový `source_type_id`.
+
+---
+
+## Příklady: přidání K2 a Oracle
+
+**K2 (SQL Server engine)** — sdílí connector s ostatními SQL Server zdroji, takže jen:
+1. Řádek v `def.SourceDefinitions` se `source_type_id=1` + secrets v KV (viz *Registrace nového on-prem zdroje*).
+2. Šablony `templates/dbt_model_{source_id}_full.sql.j2` (+ `_increment.sql.j2`, pokud nějaký objekt má `write_mode=increment`) — typicky cp ze source 3 a uprav.
+3. `def.DataTypeMapping` pro `source_type_id=1` už existuje, reuse.
+
+**Oracle (hypotetický)** — jiný engine, potřebuje navíc connector:
+1. `connectors/oracle.py` (zděď `BaseConnector`) + registrace v `connectors/__init__.py` (viz *Přidání nového typu zdroje*).
+2. Nový řádek v `def.SourceTypes`, pak `def.SourceDefinitions` s novým `source_type_id`.
+3. **Vyplnit `def.DataTypeMapping` pro nový `source_type_id`** — Oracle má `VARCHAR2`, `NUMBER`, `DATE`, … bez mapování model spadne.
+4. Šablony stejně jako u K2.
+
+### Na co si dát pozor
+
+- **`log_pipeline_id` (bigint)** je natvrdo v každé model šabloně a contract ho deklaruje. Ingest pipeline pro nový zdroj **musí** ten sloupec do LH_Raw přidávat, jinak model padá na `Invalid column name`.
+- **`is_lowercase`** v `def.SourceDefinitions` musí odpovídat tomu, jak ingest sloupce v LH_Raw pojmenovává (mixed case vs lowercase). Nesoulad = `Invalid column name` v SELECTu.
+- **`def.DataTypeMapping` je per `source_type_id`** — řádky se mezi typy zdrojů nesdílejí. Nový `source_type_id` = nové řádky (jinak `apply_type_mapping` nic nepřemapuje).
+- **Šablony nemají fallback** — chybějící `dbt_model_{source_id}_{write_mode}.sql.j2` = `FileNotFoundError`. Pro mode, který zdroj reálně nepoužívá, šablonu netřeba.
+- **`active_flag=0` v `def.ObjectDefinitions`** přeskočí objekt v model, contract i selectors generátoru — záznam v metadatech ale zůstává.
 
 ---
 

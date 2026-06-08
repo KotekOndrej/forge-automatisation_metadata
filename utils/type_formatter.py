@@ -34,22 +34,35 @@ def apply_type_mapping(formatted_type: str, raw_type: str, type_mappings: dict) 
     """
     Aplikuje mapování datových typů z DataTypeMapping.
 
-    Pokud mapování neexistuje → vrátí formatted_type beze změny.
-    Pokud mapování má v sobě '(' (např. 'text' → 'varchar(max)') → full override.
-    Pokud mapování je jen base type (např. 'nvarchar' → 'varchar') →
-        nahradí base type a ZACHOVÁ původní délku/přesnost.
+    type_mappings hodnota může být:
+      - dict {"target": str, "use_precision": int}  (nový formát z load_type_mappings)
+      - str  (zpětná kompatibilita, use_precision se bere jako 1)
+
+    use_precision=0 → vrátí jen cílový typ bez přesnosti (int(10,0) → bigint)
+    use_precision=1 → zachová délku/přesnost z formatted_type (nvarchar(250) → varchar(250))
 
     Příklady:
-        formatted='nvarchar(250)',  mapping nvarchar → varchar       → 'varchar(250)'
-        formatted='decimal(19,2)',  mapping decimal  → numeric       → 'numeric(19,2)'
-        formatted='int',            mapping int      → bigint        → 'bigint'
-        formatted='text',           mapping text     → varchar(max)  → 'varchar(max)' (override)
+        formatted='nvarchar(250)',  mapping nvarchar → varchar,       use_precision=1 → 'varchar(250)'
+        formatted='decimal(19,2)',  mapping decimal  → numeric,       use_precision=1 → 'numeric(19,2)'
+        formatted='int(10,0)',      mapping int      → bigint,        use_precision=0 → 'bigint'
+        formatted='text',           mapping text     → varchar(max),  use_precision=1 → 'varchar(max)'
     """
-    target = type_mappings.get(raw_type.lower())
-    if target is None:
+    entry = type_mappings.get(raw_type.lower())
+    if entry is None:
         return formatted_type
+
+    if isinstance(entry, dict):
+        target        = entry["target"]
+        use_precision = entry.get("use_precision", 1)
+    else:
+        target        = entry
+        use_precision = 1
+
+    if use_precision == 0:
+        return target
+
     if "(" in target:
-        return target  # full override
+        return target  # full override — target already carries its own params
     raw_lower = raw_type.lower()
     if formatted_type.lower().startswith(raw_lower):
         return target + formatted_type[len(raw_lower):]

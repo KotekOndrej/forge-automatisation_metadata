@@ -202,6 +202,7 @@ dbt_kwargs_base = dict(
     object_list   = object_list,
     database_name = database_name,
     schema_name   = schema_name,
+    type_mappings = type_mappings,
 )
 
 
