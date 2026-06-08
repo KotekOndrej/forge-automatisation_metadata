@@ -22,11 +22,13 @@ class BucketMappingGenerator(BaseGenerator):
       1. Najde matching buckety v def.BucketInfo podle (source_definitions_id,
          source_database_name, source_schema_name).
          NULL v BucketInfo = wildcard. Bucket musí mít alespoň jedno kritérium NOT NULL.
-         Bucket s code='DEFAULT' je vyloučen z normálního matchingu (řešen jako fallback).
-      2. Objekt může spadnout do více bucketů současně (M:N).
-      3. Pokud žádný explicit match → fallback na bucket s code='DEFAULT'.
-         Bez DEFAULT bucketu se objekt přeskočí s varováním.
-      4. Pro každý matching bucket zapíše JEDEN raw řádek.
+         Bucket s code='DEFAULT' je vyloučen z normálního matchingu.
+      2. DEFAULT bucket (code='DEFAULT') se VŽDY připojí navíc – slouží jako
+         full-refresh / disaster recovery selector pokrývající všechny objekty.
+         Pokud byl jediným bucketem (žádný explicit match), je to fellback.
+      3. Objekt může spadnout do více bucketů současně (M:N).
+      4. Pokud explicit match nic nevrátí a DEFAULT neexistuje → objekt se přeskočí.
+      5. Pro každý matching bucket zapíše JEDEN raw řádek.
 
     Idempotence (UPSERT):
       Pro každý (bucket × object):
@@ -99,16 +101,22 @@ class BucketMappingGenerator(BaseGenerator):
 
                     bucket_ids = [b["bucket_id"] for b in matching_buckets]
                     fellback   = False
+
+                    # DEFAULT bucket VŽDY připojit — slouží jako full-refresh / disaster
+                    # recovery selector, který musí obsahovat všechny objekty. Když objekt
+                    # nemá explicit match, DEFAULT je jediný (fellback=True).
+                    if default_bucket_id is not None and default_bucket_id not in bucket_ids:
+                        bucket_ids.append(default_bucket_id)
+                        if not matching_buckets:
+                            fellback = True
+
                     if not bucket_ids:
-                        if default_bucket_id is None:
-                            results[obj_name] = {
-                                "status": "skipped",
-                                "reason": "žádný explicit match a DEFAULT bucket (bucket_code='DEFAULT') v BucketInfo neexistuje",
-                            }
-                            conn.commit()
-                            continue
-                        bucket_ids = [default_bucket_id]
-                        fellback   = True
+                        results[obj_name] = {
+                            "status": "skipped",
+                            "reason": "žádný explicit match a DEFAULT bucket (bucket_code='DEFAULT') v BucketInfo neexistuje",
+                        }
+                        conn.commit()
+                        continue
 
                     insert_count, update_count = self._upsert_rows(cursor, bucket_ids, object_id, raw_type_id)
                     conn.commit()
