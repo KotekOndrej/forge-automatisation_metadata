@@ -39,5 +39,5 @@ models:
 {% endif %}
 {% endfor %}
       - name: log_pipeline_id
-        data_type: varchar(8000)
-        description: "ID pipeline, která řádek naloadovala (přidává ingest do LH_Raw). Musí sedět s model generátorem (LOG_PIPELINE_ID)."
+        data_type: bigint
+        description: "ID pipeline, která řádek naloadovala (přidává ingest do LH_Raw jako bigint). Musí sedět s model generátorem (LOG_PIPELINE_ID)."

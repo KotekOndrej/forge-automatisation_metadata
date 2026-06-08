@@ -2,14 +2,10 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 
 from generators.base import BaseDbtGenerator
+from utils.type_formatter import apply_type_mapping
 
 TEMPLATES_DIR    = Path(__file__).parent.parent.parent / "templates"
 CUSTOM_SEPARATOR = "-- ═══ CUSTOM CODE — edit below this line ═══"
-
-# log_pipeline_id přidává ingest pipeline do LH_Raw, NENÍ v def.ColumnDefinitions.
-# Generátor ho připojuje ručně jako poslední sloupec. V raw je string – necháváme
-# string i v bronze (passthrough), pro číselné porovnání se castuje na INT v šabloně.
-LOG_PIPELINE_ID = "log_pipeline_id"
 
 # Odsazení pokračovacích řádků v SELECT (zarovnání pod první sloupec)
 _COL_INDENT = "        "
@@ -71,6 +67,16 @@ class DbtModelGenerator(BaseDbtGenerator):
                 results[obj_name] = {"status": "skipped", "reason": str(e)}
                 continue
 
+            # active_flag=0 v def.ObjectDefinitions → objekt je v metadatech, ale do dbt
+            # se s ním nepočítá (model se negeneruje, selektory ho ignorují, ingest ho
+            # skipuje vlastní logikou). Záznam v ObjectDefinitions a ColumnDefinitions
+            # zůstává — slouží jako historie/dokumentace.
+            if not int(obj_dict.get("active_flag") or 0):
+                msg = "active_flag=0 v ObjectDefinitions"
+                print(f"  ⚠  {obj_name}: {msg}")
+                results[obj_name] = {"status": "skipped", "reason": msg}
+                continue
+
             source_id     = self.source_def["source_definitions_id"]
             source_short  = self.source_def["short_name"].lower()
             db            = self.database_name.lower()
@@ -102,13 +108,29 @@ class DbtModelGenerator(BaseDbtGenerator):
             # default_column_name (lowercase verze source_column_name) pro [bracketed] název.
             # Alias se generuje VŽDY (i když raw_col == effective) – defensive style,
             # explicitní lowercase output bez ohledu na případnou case anomálii ve zdroji.
+            #
+            # CAST string sloupců: Lakehouse skladuje VŠECHNY string sloupce jako varchar(8000)
+            # bez ohledu na deklarovanou délku. Bronze contract má přesné typy (varchar(N)).
+            # Warehouse odmítá implicit conversion varchar(8000) → varchar(N) ("String or binary
+            # data would be truncated"). Řešení: explicit CAST v SELECT. Pro non-string typy
+            # CAST není potřeba.
+            #
+            # Cílový typ pro CAST se zjišťuje dynamicky z def.DataTypeMapping přes apply_type_mapping
+            # (self.type_mappings) — tj. char→varchar atd. řídí mapping tabulka, ne hard-coded logika
+            # v generátoru. Pokud má řádek v def.ColumnDefinitions ještě starý char(21) (mapping
+            # přidán později, řádek nebyl re-genovaný), apply_type_mapping ho při emitu opraví.
             source_exprs = []
             for _, col in cols_df.iterrows():
-                raw_col   = col["default_column_name"]                  # co je v LH_Raw (lowercase)
-                effective = col["custom_column_name"] or raw_col        # co jde do bronze
-                source_exprs.append(f"[{raw_col}] AS {effective}")
-            # log_pipeline_id přidán ručně jako poslední (není v ColumnDefinitions), passthrough z raw.
-            source_exprs.append(f"{LOG_PIPELINE_ID} AS {LOG_PIPELINE_ID}")
+                raw_col    = col["default_column_name"]                  # co je v LH_Raw (lowercase)
+                effective  = col["custom_column_name"] or raw_col        # co jde do bronze
+                eff_type   = col["custom_data_type"] or col["default_data_type"]
+                base_type  = (eff_type or "").split("(", 1)[0].strip().lower()
+                final_type = apply_type_mapping(eff_type, base_type, self.type_mappings) if eff_type else None
+                cast_to    = final_type if final_type and final_type.lower().startswith("varchar") else None
+                expr       = f"CAST([{raw_col}] AS {cast_to})" if cast_to else f"[{raw_col}]"
+                source_exprs.append(f"{expr} AS {effective}")
+            # log_pipeline_id se NEpřidává v generátoru — patří do per-source šablony
+            # (universal pattern pro LH_Raw, ale lokální v load logice té šablony).
             source_columns = (",\n" + _COL_INDENT).join(source_exprs)
 
             # PK sloupce → unique_key pro merge.

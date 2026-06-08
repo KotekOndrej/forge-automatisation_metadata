@@ -107,12 +107,14 @@ class BaseDbtGenerator(BaseGenerator):
         database_name: str,
         schema_name:   str,
         output_path:   str,
+        type_mappings: dict = None,
     ):
         super().__init__(source_def)
         self.object_list   = object_list
         self.database_name = database_name
         self.schema_name   = schema_name
         self.output_path   = output_path
+        self.type_mappings = type_mappings or {}
 
     @property
     @abstractmethod

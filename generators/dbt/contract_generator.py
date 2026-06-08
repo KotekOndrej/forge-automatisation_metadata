@@ -37,6 +37,14 @@ class DbtContractGenerator(BaseDbtGenerator):
                 results[obj_name] = {"status": "skipped", "reason": str(e)}
                 continue
 
+            # active_flag=0 → objekt je v metadatech, ale do dbt nepočítá (model ani
+            # contract negenerovat, selektory ho ignorují). Záznam v def. zůstává.
+            if not int(obj_dict.get("active_flag") or 0):
+                msg = "active_flag=0 v ObjectDefinitions"
+                print(f"  ⚠  {obj_name}: {msg}")
+                results[obj_name] = {"status": "skipped", "reason": msg}
+                continue
+
             # Objekt existuje v def, ale nemá žádné sloupce – nemá smysl generovat contract
             # (typicky stale řádek v ObjectDefinitions po smazaném/přejmenovaném zdroji,
             # nebo objekt nenalezený v source DB v aktuálním běhu)

@@ -155,6 +155,7 @@ class DbtBronzeSelectorsGenerator(BaseDbtGenerator):
                 WHERE bm.active_flag    = 1
                   AND bm.object_type_id = ?
                   AND bi.active_flag    = 1
+                  AND od.active_flag    = 1
                 ORDER BY bm.bucket_id, od.target_table_name
             """, table_type_id)
             cols = [c[0] for c in cursor.description]
