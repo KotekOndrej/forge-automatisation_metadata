@@ -220,7 +220,8 @@ for name in generator_names:
         g = cls(**metadata_kwargs, df_objects=None)
     elif name == "BucketMappingGenerator":
         # Píše do Fabric SQL DB (load.BucketMapping), žádný dbt target, žádný output_path.
-        g = cls(**dbt_kwargs_base)
+        # Nedědí z BaseDbtGenerator, takže type_mappings ho nezajímá.
+        g = cls(**{k: v for k, v in dbt_kwargs_base.items() if k != "type_mappings"})
     else:
         output_path = target_configs[cls.target]["local_path"]
         g = cls(**dbt_kwargs_base, output_path=output_path)
