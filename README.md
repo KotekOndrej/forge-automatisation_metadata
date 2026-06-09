@@ -245,6 +245,7 @@ Metadata sloupců.
 
 | Sloupec | Kdo plní | Popis |
 |---|---|---|
+| `source_column_name` | skript | název přímo ze zdroje (preserves case z INFORMATION_SCHEMA). Při re-introspekci se self-healuje na aktuální case — užitečné, když se ve view změní alias (např. `valid_from` → `Valid_From`). Matching uloženého a aktuálního sloupce probíhá case-insensitive (SQL Server unique constraint je taky CI). |
 | `default_column_name` | skript | lowercase název ze zdroje |
 | `default_data_type` | skript | datový typ po aplikaci mapování |
 | `custom_column_name` | uživatel | přejmenování sloupce v cíli |

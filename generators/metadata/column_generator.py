@@ -62,10 +62,18 @@ class ColumnGenerator(BaseMetadataGenerator):
                     continue
                 object_id = obj_record[0]
 
-                src_cols      = df_columns[df_columns["object_name"] == obj_name]
-                src_col_names = set(src_cols["column_name"].tolist())
+                src_cols            = df_columns[df_columns["object_name"] == obj_name]
+                # Lowercase pro robust matching mezi uloženými a aktuálními sloupci.
+                # SQL Server unique constraint na (object_id, source_column_name) je
+                # case-insensitive (default collation), takže Python lookupy musí být
+                # taky lowercase – jinak se při změně case ve zdroji (typicky alias
+                # change ve view) spadne INSERT větev na unique violation, nebo
+                # tombstone smyčka omylem označí mismatched sloupec is_deleted=1.
+                src_col_names_lower = set(src_cols["column_name"].str.lower().tolist())
 
-                # Existující sloupce v DB
+                # Existující sloupce v DB.
+                # Klíč: lowercase source_column_name. Hodnota si pamatuje stored case
+                # pro display v logu i pro UPDATE (self-heal case).
                 # custom_column_name potřebujeme pro správné určení increment_col
                 # (COALESCE custom, default) – ingest pipeline si z ObjectDefinitions.increment_col
                 # bere effective name pro filtraci dat.
@@ -75,8 +83,9 @@ class ColumnGenerator(BaseMetadataGenerator):
                     WHERE object_id = ?
                 """, object_id)
                 existing_rows = {
-                    row[1]: {
+                    row[1].lower(): {
                         "column_id":          row[0],
+                        "source_column_name": row[1],
                         "is_active":          row[2],
                         "is_deleted":         row[3],
                         "custom_column_name": row[4],
@@ -89,7 +98,7 @@ class ColumnGenerator(BaseMetadataGenerator):
 
                 for _, col in src_cols.iterrows():
                     col_name = col["column_name"]
-                    existing = existing_rows.get(col_name)
+                    existing = existing_rows.get(col_name.lower())
                     vals     = self._prepare_vals(col)
 
                     # increment_col = effective name (COALESCE custom, default).
@@ -123,10 +132,15 @@ class ColumnGenerator(BaseMetadataGenerator):
                         stats["inserted"].append(col_name)
 
                     else:
-                        # UPDATE – přepiš pouze default_*, custom_* nikdy neměň
+                        # UPDATE – přepiš default_*, custom_* nikdy neměň.
+                        # source_column_name self-healuje case ze zdroje: když se ve
+                        # view změnil alias (např. valid_from → Valid_From), stored
+                        # hodnota se srovná s aktuálním INFO_SCHEMA. Matching řádku
+                        # je přes column_id (PK), takže přejmenování je bezpečné.
                         cursor.execute("""
                             UPDATE [def].[ColumnDefinitions]
                             SET
+                                source_column_name  = ?,
                                 ordinal_position    = ?,
                                 source_data_type    = ?,
                                 formatted_data_type = ?,
@@ -142,6 +156,7 @@ class ColumnGenerator(BaseMetadataGenerator):
                                 updated_at          = SYSUTCDATETIME()
                             WHERE column_id = ?
                         """,
+                            col_name,
                             vals["ordinal_position"],
                             vals["source_data_type"], vals["formatted_data_type"],
                             vals["max_length"], vals["precision"], vals["scale"],
@@ -154,15 +169,18 @@ class ColumnGenerator(BaseMetadataGenerator):
                         if existing["is_active"] == 0:
                             stats["inactive"].append(col_name)
 
-                # Smazané sloupce → is_deleted=1
-                for col_name, existing in existing_rows.items():
-                    if col_name not in src_col_names and existing["is_deleted"] == 0:
+                # Smazané sloupce → is_deleted=1.
+                # Porovnání lowercase ↔ lowercase (existing_rows klíče + src_col_names_lower)
+                # zaručuje, že case mismatch ve view aliasu neoznačí existující sloupec
+                # jako "zmizel ze zdroje". Display v statu si bere stored case z dictu.
+                for col_key, existing in existing_rows.items():
+                    if col_key not in src_col_names_lower and existing["is_deleted"] == 0:
                         cursor.execute("""
                             UPDATE [def].[ColumnDefinitions]
                             SET is_deleted = 1, updated_at = SYSUTCDATETIME()
                             WHERE column_id = ?
                         """, existing["column_id"])
-                        stats["deleted"].append(col_name)
+                        stats["deleted"].append(existing["source_column_name"])
 
                 # Inkrementální sloupec → aktualizuj ObjectDefinitions.
                 # write_mode='increment' platí i pro VIEW – ingest pipeline ho takhle potřebuje
