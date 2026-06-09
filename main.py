@@ -13,6 +13,7 @@ from generators.dbt.source_generator    import DbtSourceGenerator
 from generators.dbt.project_generator   import DbtProjectGenerator
 from generators.dbt.selectors_generator import DbtBronzeSelectorsGenerator
 from generators.bucket.mapping_generator import BucketMappingGenerator
+from fabric.active_objects             import load_active_object_groups
 
 
 # ============================================================
@@ -50,6 +51,10 @@ DBT_GENERATORS = {
     "DbtProjectGenerator", "DbtBronzeSelectorsGenerator",
 }
 
+# Metadata generátory čtou on-prem DB a UPSERTují do def.*. --all-active je vědomě
+# přeskakuje (regenerace dbt artefaktů, ne metadata refresh).
+METADATA_GENERATORS = {"ObjectGenerator", "ColumnGenerator"}
+
 
 # ============================================================
 # CLI
@@ -58,9 +63,16 @@ parser = argparse.ArgumentParser(description="On-Prem DB Introspection & dbt Gen
 
 parser.add_argument("--source-id",       type=int, default=None, help="ID zdroje z SourceDefinitions")
 parser.add_argument("--source-name",     type=str, default=None, help="Název zdroje z SourceDefinitions")
-parser.add_argument("--database",        type=str, required=True, help="Název databáze na zdroji")
-parser.add_argument("--schema",          type=str, default="dbo", help="Název schématu (default: dbo)")
-parser.add_argument("--objects",         type=str, required=True, help="Objekty oddělené čárkou: Customer,Order")
+parser.add_argument("--database",        type=str, default=None,
+                    help="Název databáze na zdroji (povinný bez --all-active; s --all-active wildcard).")
+parser.add_argument("--schema",          type=str, default=None,
+                    help="Název schématu (default: 'dbo' bez --all-active; s --all-active wildcard).")
+parser.add_argument("--objects",         type=str, default=None,
+                    help="Objekty oddělené čárkou: Customer,Order (povinné bez --all-active).")
+parser.add_argument("--all-active",      action="store_true",
+                    help="Místo --objects vezmi všechny aktivní objekty (active_flag=1) z def.ObjectDefinitions "
+                         "v scope --source-id + volitelně --database + --schema. Nelze kombinovat s --objects ani --git. "
+                         "Metadata generátory (ObjectGenerator/ColumnGenerator) se přeskočí.")
 parser.add_argument("--generators",      type=str, default="metadata",
                     help=f"Generátory k spuštění (default: metadata). Dostupné: {list(GENERATOR_MAP.keys())}")
 parser.add_argument("--git",             nargs="?", const="__ALL__", default=None, metavar="TARGET[,TARGET...]",
@@ -79,14 +91,30 @@ args = parser.parse_args()
 if not args.source_id and not args.source_name:
     parser.error("Zadej alespoň --source-id nebo --source-name.")
 
+# --objects vs --all-active: právě jedno musí být zadáno (XOR).
+if args.objects and args.all_active:
+    parser.error("--objects a --all-active nelze kombinovat.")
+if not args.objects and not args.all_active:
+    parser.error("Zadej buď --objects (klasický režim), nebo --all-active (regenerace z def.ObjectDefinitions).")
+
 source_id     = args.source_id
 source_name   = args.source_name
 database_name = args.database
 schema_name   = args.schema
-object_list   = [o.strip() for o in args.objects.split(",") if o.strip()]
 
-if not object_list:
-    parser.error("--objects nesmí být prázdný.")
+if args.all_active:
+    # Scope: source je povinný (řeší se výše), database/schema jsou wildcards pokud None.
+    # object_list naplníme po načtení source_def z def.ObjectDefinitions.
+    object_list = []
+else:
+    # Klasický režim: --database povinný, --schema default 'dbo', --objects povinný.
+    if not database_name:
+        parser.error("--database je povinný bez --all-active.")
+    if schema_name is None:
+        schema_name = "dbo"
+    object_list = [o.strip() for o in args.objects.split(",") if o.strip()]
+    if not object_list:
+        parser.error("--objects nesmí být prázdný.")
 
 # Výběr generátorů
 requested_keys  = [k.strip() for k in args.generators.split(",")]
@@ -106,6 +134,19 @@ generator_names = [n for n in generator_names if n in AVAILABLE_GENERATORS]
 for name in unavailable:
     print(f"  ⚠  Generátor '{name}' zatím není implementován, přeskakuji.")
 
+# --all-active přeskakuje metadata generátory (on-prem introspekce + UPSERT do def.*
+# by ve smyčce po (db, schema) jen překážela). Pro metadata refresh slouží klasický
+# režim s --objects.
+if args.all_active:
+    skipped_metadata = [n for n in generator_names if n in METADATA_GENERATORS]
+    if skipped_metadata:
+        print(f"  ⚠  --all-active vynechává metadata generátory: {', '.join(skipped_metadata)}")
+        print(f"     (pro on-prem introspekci a metadata refresh použij --objects)")
+    generator_names = [n for n in generator_names if n not in METADATA_GENERATORS]
+
+if not generator_names:
+    parser.error("Po filtraci nezbyly žádné generátory ke spuštění.")
+
 # Automaticky vyhodnoť targety podle vybraných dbt generátorů.
 # Každý dbt generátor má class-level atribut `target` (např. "bronze", "silver").
 dbt_generator_names = [n for n in generator_names if n in DBT_GENERATORS]
@@ -116,6 +157,11 @@ has_dbt_generators  = bool(dbt_generator_names)
 # Git targety – z --git flag. None = no git, "__ALL__" = všechny required, jinak comma list.
 git_targets: list[str] = []
 if args.git is not None:
+    if args.all_active:
+        parser.error(
+            "--all-active a --git nelze kombinovat. --all-active dělá lokální regeneraci napříč "
+            "více (db, schema); pro cílený git push použij --objects."
+        )
     if not has_dbt_generators:
         parser.error("--git má smysl jen pro dbt generátory. Vybrané generátory nic do dbt repa nezapisují.")
     if args.git == "__ALL__":
@@ -138,9 +184,12 @@ print("ON-PREM DB INTROSPECTION & DBT GENERATOR")
 print("=" * 60)
 print(f"  source_id    : {source_id}")
 print(f"  source_name  : {source_name}")
-print(f"  database     : {database_name}")
-print(f"  schema       : {schema_name}")
-print(f"  objekty      : {', '.join(object_list)}")
+print(f"  database     : {database_name if database_name else '*  (--all-active wildcard)'}")
+print(f"  schema       : {schema_name   if schema_name   else '*  (--all-active wildcard)'}")
+if args.all_active:
+    print(f"  objekty      : --all-active (načtou se z def.ObjectDefinitions po INIT)")
+else:
+    print(f"  objekty      : {', '.join(object_list)}")
 print(f"  generátory   : {', '.join(generator_names)}")
 if has_dbt_generators:
     targets_str = ", ".join(f"{t} → {target_configs[t]['local_path']}" for t in required_targets)
@@ -175,7 +224,8 @@ print(f"  → {source_def['source_name']} | typ: {source_type} | is_lowercase: {
 print(f"  → {len(type_mappings)} mapování datových typů načteno")
 print(f"  → {credentials['server']}:{credentials.get('port')}")
 
-# Vyřeš feature branch pro --git (potřebuje source_def["short_name"])
+# Vyřeš feature branch pro --git (potřebuje source_def["short_name"]).
+# Git je v --all-active zakázán, takže database_name/schema_name jsou v této větvi zaručené.
 feature_branch = None
 if git_targets:
     feature_branch = args.branch or (
@@ -185,58 +235,88 @@ if git_targets:
     print(f"  → feature branch: {feature_branch}")
 
 
-# 3. Společné argumenty
-metadata_kwargs = dict(
-    source_def    = source_def,
-    connector     = connector,
-    credentials   = credentials,
-    database_name = database_name,
-    schema_name   = schema_name,
-    object_list   = object_list,
-    type_mappings = type_mappings,
-    is_lowercase  = is_lowercase,
-)
+# 3. Rozšíření scope pro --all-active.
+# V klasickém režimu je `groups` jednoprvkový list z CLI argů; v --all-active
+# se naplní distinct (db, schema) trojkami z def.ObjectDefinitions. Per group
+# se vytvoří vlastní instance generátorů, výsledky se akumulují do `results`.
+if args.all_active:
+    groups = load_active_object_groups(
+        source_id = source_def["source_definitions_id"],
+        database  = database_name,
+        schema    = schema_name,
+    )
+    if not groups:
+        scope_desc = f"source={source_def['source_name']}"
+        if database_name: scope_desc += f", db={database_name}"
+        if schema_name:   scope_desc += f", schema={schema_name}"
+        print(f"\n  ℹ  Žádné aktivní objekty pro scope ({scope_desc}). Nic ke spuštění.")
+        sys.exit(0)
 
-dbt_kwargs_base = dict(
-    source_def    = source_def,
-    object_list   = object_list,
-    database_name = database_name,
-    schema_name   = schema_name,
-    type_mappings = type_mappings,
-)
-
-
-# 4. Sestavení generátorů – output_path per target z target_configs
-generators       = []
-object_generator = None
-
-for name in generator_names:
-    cls = AVAILABLE_GENERATORS[name]
-
-    if name == "ObjectGenerator":
-        g = cls(**metadata_kwargs)
-        object_generator = g
-    elif name == "ColumnGenerator":
-        g = cls(**metadata_kwargs, df_objects=None)
-    elif name == "BucketMappingGenerator":
-        # Píše do Fabric SQL DB (load.BucketMapping), žádný dbt target, žádný output_path.
-        # Nedědí z BaseDbtGenerator, takže type_mappings ho nezajímá.
-        g = cls(**{k: v for k, v in dbt_kwargs_base.items() if k != "type_mappings"})
-    else:
-        output_path = target_configs[cls.target]["local_path"]
-        g = cls(**dbt_kwargs_base, output_path=output_path)
-
-    generators.append(g)
+    total_objects = sum(len(tbls) for _, _, tbls in groups)
+    print(f"\n  → --all-active scope: {len(groups)} skupin (db, schema), celkem {total_objects} objektů")
+    for db, sch, tbls in groups:
+        print(f"     • {db}.{sch}: {len(tbls)} objektů")
+else:
+    groups = [(database_name, schema_name, object_list)]
 
 
-# 5. Spuštění generátorů
+# 4. Smyčka přes (db, schema) skupiny: sestavení a spuštění generátorů.
+# V klasickém režimu má smyčka jednu iteraci – shodné chování jako dříve.
 results = []
-for g in generators:
-    if g.__class__.__name__ == "ColumnGenerator" and object_generator is not None:
-        g.df_objects = object_generator.df_objects
+for group_db, group_schema, group_objects in groups:
+    if len(groups) > 1:
+        print("\n" + "─" * 60)
+        print(f"  ▶ Skupina: {group_db}.{group_schema}  ({len(group_objects)} objektů)")
+        print("─" * 60)
 
-    ok = g.run()
-    results.append((g, ok))
+    metadata_kwargs = dict(
+        source_def    = source_def,
+        connector     = connector,
+        credentials   = credentials,
+        database_name = group_db,
+        schema_name   = group_schema,
+        object_list   = group_objects,
+        type_mappings = type_mappings,
+        is_lowercase  = is_lowercase,
+    )
+
+    dbt_kwargs_base = dict(
+        source_def    = source_def,
+        object_list   = group_objects,
+        database_name = group_db,
+        schema_name   = group_schema,
+        type_mappings = type_mappings,
+    )
+
+    # Sestavení generátorů – output_path per target z target_configs
+    group_generators = []
+    object_generator = None
+
+    for name in generator_names:
+        cls = AVAILABLE_GENERATORS[name]
+
+        if name == "ObjectGenerator":
+            g = cls(**metadata_kwargs)
+            object_generator = g
+        elif name == "ColumnGenerator":
+            g = cls(**metadata_kwargs, df_objects=None)
+        elif name == "BucketMappingGenerator":
+            # Píše do Fabric SQL DB (load.BucketMapping), žádný dbt target, žádný output_path.
+            # Nedědí z BaseDbtGenerator, takže type_mappings ho nezajímá.
+            g = cls(**{k: v for k, v in dbt_kwargs_base.items() if k != "type_mappings"})
+        else:
+            output_path = target_configs[cls.target]["local_path"]
+            g = cls(**dbt_kwargs_base, output_path=output_path)
+
+        group_generators.append(g)
+
+    # Spuštění generátorů v rámci skupiny
+    for g in group_generators:
+        if g.__class__.__name__ == "ColumnGenerator" and object_generator is not None:
+            g.df_objects = object_generator.df_objects
+
+        ok = g.run()
+        results.append((g, ok))
 
 
 # 6. Git commit + push – per target vybraný v --git, jen pokud generátory daného targetu uspěly
@@ -267,10 +347,27 @@ print("\n" + "=" * 60)
 print("VÝSLEDKY")
 print("=" * 60)
 success_count = sum(1 for _, ok in results if ok)
-for g, ok in results:
-    status = "✓" if ok else "✗"
-    print(f"  {status} {g.name}")
 
-print(f"\nDokončeno: {success_count}/{len(results)} generátorů úspěšně.")
+if len(groups) > 1:
+    # Multi-group: agreguj per třída napříč skupinami
+    from collections import Counter
+    class_total   = Counter()
+    class_success = Counter()
+    for g, ok in results:
+        class_total[g.__class__.__name__]   += 1
+        if ok:
+            class_success[g.__class__.__name__] += 1
+    for name in class_total:
+        status = "✓" if class_success[name] == class_total[name] else "✗"
+        print(f"  {status} {name}: {class_success[name]}/{class_total[name]} skupin OK")
+else:
+    for g, ok in results:
+        status = "✓" if ok else "✗"
+        print(f"  {status} {g.name}")
+
+if len(groups) > 1:
+    print(f"\nDokončeno: {success_count}/{len(results)} běhů úspěšně ({len(groups)} skupin).")
+else:
+    print(f"\nDokončeno: {success_count}/{len(results)} generátorů úspěšně.")
 if success_count < len(results):
     sys.exit(1)

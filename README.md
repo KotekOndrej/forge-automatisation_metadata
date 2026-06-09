@@ -22,7 +22,8 @@ framework/
 │
 ├── fabric/
 │   ├── connection.py              # Připojení k Fabric SQL DB
-│   └── source_definition.py       # Načtení SourceDefinition + credentials z KV
+│   ├── source_definition.py       # Načtení SourceDefinition + credentials z KV
+│   └── active_objects.py          # Helper pro --all-active (čte def.ObjectDefinitions)
 │
 ├── connectors/
 │   ├── base.py                    # Abstraktní BaseConnector
@@ -101,6 +102,49 @@ python main.py --source-id 3 --database L01_Stage --schema sap \
     --objects Material --generators all
 ```
 
+### Regenerace všeho aktivního ze zdroje (`--all-active`)
+
+Alternativa k `--objects`. Místo manuálního výčtu objektů vezme všechny řádky z
+`def.ObjectDefinitions`, které mají `active_flag=1` v zadaném scope. Hodí se,
+když chceš znovu vygenerovat dbt artefakty po změně šablon, kontraktu, mappingu
+typů apod. — bez nutnosti pamatovat si seznam objektů.
+
+`--all-active` rozšiřuje scope podle toho, **co nevyplníš**:
+
+| CLI | Scope |
+|---|---|
+| `--source-id 3 --all-active` | všechny `(db, schema)` aktivní v zdroji 3 |
+| `--source-id 3 --database DW_STARS --all-active` | všechna schemata v DW_STARS |
+| `--source-id 3 --database DW_STARS --schema dbo --all-active` | jen ta jedna trojka |
+
+Zdroj je **vždy povinný** — `--all-active` nikdy nesvede „všechny zdroje".
+
+**Pravidla `--all-active`:**
+- Nelze kombinovat s `--objects` (právě jeden režim).
+- Nelze kombinovat s `--git` (multi-(db, schema) push by byl nepřehledný; pro
+  cílený push použij `--objects`). Push si po regeneraci uděláš ručně.
+- Metadata generátory (`ObjectGenerator`/`ColumnGenerator`) se **automaticky
+  přeskakují** s warningem — `--all-active` je regenerace dbt artefaktů, ne
+  refresh metadat. Pro on-prem introspekci použij `--objects`.
+- Při prázdném výsledku (žádné aktivní objekty ve scope) skončí s exit 0
+  a hláškou — žádné selhání.
+
+**Příklady:**
+
+```bash
+# Regeneruj všechny modely + contracty pro celý zdroj 3
+python main.py --source-id 3 --all-active --generators dbt_model,dbt_contract
+
+# Regeneruj všechno (dbt + bucket_mapping) pro DW_STARS / dbo
+python main.py --source-id 3 --database DW_STARS --schema dbo --all-active --generators all
+
+# Regeneruj jen sources.yml napříč všemi schematy v DW_STARS
+python main.py --source-id 3 --database DW_STARS --all-active --generators dbt_source
+```
+
+Při více než jedné `(db, schema)` skupině konsolidace v reportu zobrazí počet
+úspěšných běhů per třída napříč skupinami.
+
 ### Opt-in Git workflow (pull → feature branch → commit → push → PR URL)
 Framework **nepushuje přímo do `main`**. Vytvoří feature branch, pushne ji a vypíše URL
 pro vytvoření Pull Requestu proti base branch (typicky `main`).
@@ -157,7 +201,10 @@ a vyrobí pull/push per unique target. Žádný `--target` CLI flag.
 | Flag | Povinný | Co dělá |
 |------|---------|---------|
 | `--source-id` / `--source-name` | Ano (alespoň jeden) | Identifikace zdroje v `def.SourceDefinitions` |
-| `--database`, `--schema`, `--objects` | Ano | Co načítat ze zdrojové DB |
+| `--objects` | Ano (bez `--all-active`) | Seznam objektů čárkou (`Customer,Order`). |
+| `--database` | Ano (bez `--all-active`) | Název databáze na zdroji. S `--all-active` volitelný — pokud chybí, slouží jako wildcard. |
+| `--schema` | Ne (default `dbo`) | S `--all-active` volitelný a slouží jako wildcard, jinak default `dbo`. |
+| `--all-active` | Ne | Místo `--objects` vezmi všechny aktivní objekty (`active_flag=1`) z `def.ObjectDefinitions` v scope. Nelze kombinovat s `--objects` ani `--git`. Metadata generátory se přeskočí. |
 | `--generators` | Ne (default `metadata`) | Které generátory spustit. Target určuje sám generátor. |
 | `--git [target,...]` | Ne (default vypnuto) | Aktivuje pull + push. Bez hodnoty = všechny targety generátorů. S hodnotou = jen vybrané. Bez flagu = jen lokální zápis. |
 | `--branch` | Ne | Vlastní jméno feature branch (jinak auto-gen `dbt-gen/{source}/{db}/{schema}/{date}`) |
@@ -568,7 +615,7 @@ Model šablony **musí** obsahovat řádek:
 - **`is_lowercase`** v `def.SourceDefinitions` musí odpovídat tomu, jak ingest sloupce v LH_Raw pojmenovává (mixed case vs lowercase). Nesoulad = `Invalid column name` v SELECTu.
 - **`def.DataTypeMapping` je per `source_type_id`** — řádky se mezi typy zdrojů nesdílejí. Nový `source_type_id` = nové řádky (jinak `apply_type_mapping` nic nepřemapuje).
 - **Šablony nemají fallback** — chybějící `dbt_model_{source_id}_{write_mode}.sql.j2` = `FileNotFoundError`. Pro mode, který zdroj reálně nepoužívá, šablonu netřeba.
-- **`active_flag=0` v `def.ObjectDefinitions`** přeskočí objekt v model, contract i selectors generátoru — záznam v metadatech ale zůstává.
+- **`active_flag=0` v `def.ObjectDefinitions`** přeskočí objekt v model, contract i selectors generátoru — záznam v metadatech ale zůstává. `--all-active` taky takový objekt ignoruje (filtruje `active_flag=1`), takže deaktivace v def je spolehlivý killswitch napříč všemi generátory.
 
 ---
 
