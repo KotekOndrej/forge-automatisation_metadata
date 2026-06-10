@@ -240,6 +240,68 @@ Pro `auth_type='windows'` (Trusted Connection) se `key_vault_secrets_json` nevyp
 ### `def.ObjectDefinitions`
 Metadata objektů – tabulky/views, write_mode, increment_col.
 
+#### Ruční přejmenování targetu (rename workflow)
+
+`target_table_name` lze v def **ručně přepsat** (UPDATE), typicky při migraci,
+kdy se bronze target má jmenovat jinak než zdroj. Příklad: source view
+`sales_order_fabric_migration_v` chceš mít v bronze jako `sales_order_v`.
+
+Po ručním přejmenování v def **dál pracuješ s původním source name**:
+```bash
+# Refresh metadat – uvádíš source name (= def.source_table_name)
+python main.py --source-id 3 --database L01_Stage --schema sap \
+    --objects sales_order_fabric_migration_v --generators metadata
+
+# Regenerace dbt – stejné source name
+python main.py --source-id 3 --database L01_Stage --schema sap \
+    --objects sales_order_fabric_migration_v \
+    --generators dbt_model,dbt_contract,dbt_source
+
+# Nebo přes --all-active (čte source_table_name z def automaticky)
+python main.py --source-id 3 --all-active --generators dbt_model,dbt_contract
+```
+
+ObjectGenerator matchuje existující řádek po `source_table_name`
+(case-insensitive), `target_table_name` v UPDATE větvi netýká — přejmenování
+přežije re-introspekce.
+
+Kam se `target_table_name` po přejmenování propíše:
+
+| Generátor | Použití `target_table_name` |
+|---|---|
+| `DbtModelGenerator` | filename `stg_sales_order_v_<db>_<schema>.sql` + `{{ source(..., 'sales_order_v') }}` reference |
+| `DbtContractGenerator` | filename `stg_sales_order_v_<db>_<schema>.yml` |
+| `DbtSourceGenerator` | `_sources.yml` entry `name: sales_order_v` |
+| `BucketMappingGenerator` | (přes object_id, target je jen pro display) |
+| `DbtBronzeSelectorsGenerator` | jméno modelu v selectoru přes `stg_{target_table_name}_..._...` |
+
+> ⚠ **Ingest pipeline (mimo framework) musí respektovat `target_table_name`** —
+> load do `LH_Raw` zapisovat pod ten cílový název (`sales_order_v`), ne pod
+> source název. Jinak dbt model spadne na `Invalid object name`, protože
+> hledá tabulku pod target jménem.
+
+#### Konflikt targetu
+
+Pokud na zdroji existuje další objekt, jehož přirozený target by kolidoval
+s ručně přejmenovaným (pokračování příkladu: source view `sales_order_v` →
+implicitní target `sales_order_v`), ObjectGenerator ho **nezaloží** a vypíše
+warning:
+
+```
+[ ObjectGenerator ] Spouštím...
+  ✗ Konflikt targetu (1):
+     - sales_order_v → target 'sales_order_v' v dwhprod_l01_stage_sap už drží source 'sales_order_fabric_migration_v'
+     (přejmenuj target ručně, nebo objekt vynech ze --objects)
+```
+
+Kontrola probíhá v rámci `(source_definitions_id, target_schema_name)`
+a započítá i řádky s `active_flag=0` — deaktivovaný řádek target pořád "drží"
+(jinak by se duplicita znovu vyrobila po případné reaktivaci).
+
+Downstream generátory (Column, dbt_*, BucketMapping, Selectors) konfliktní
+objekt gracefully přeskočí (nemají v def na čem stavět — `_load_metadata`
+nenajde řádek).
+
 ### `def.ColumnDefinitions`
 Metadata sloupců.
 
