@@ -56,8 +56,39 @@ class ObjectGenerator(BaseMetadataGenerator):
                         SET object_type = ?
                         WHERE object_id = ?
                     """, obj_type, existing[0])
-                    results[obj_name] = "exists"
+                    results[obj_name] = {"status": "exists"}
                 else:
+                    # Před INSERT ověř, že navržený target_table_name ještě není v rámci
+                    # (source_definitions_id, target_schema_name) zabraný jiným source řádkem.
+                    # Scénář: uživatel ručně přejmenoval target u řádku, aby se na bronze
+                    # mapoval jiný název (např. source 'sales_order_fabric_migration_v' →
+                    # target 'sales_order_v'). Pokud teď introspekce dotáhne i source view
+                    # 'sales_order_v', INSERT s target_table_name='sales_order_v' by založil
+                    # duplicitní target. Místo toho skip s warningem.
+                    # Konflikt detekujeme i proti řádkům s active_flag=0 – deaktivovaný řádek
+                    # cílový název pořád "drží" (jinak by se duplicita znovu vyrobila po
+                    # případné reaktivaci).
+                    cursor.execute("""
+                        SELECT source_table_name
+                        FROM [def].[ObjectDefinitions]
+                        WHERE source_definitions_id    = ?
+                          AND target_schema_name       = ?
+                          AND LOWER(target_table_name) = LOWER(?)
+                    """,
+                        self.source_def["source_definitions_id"],
+                        target_schema,
+                        stored_obj_name,
+                    )
+                    claimed = cursor.fetchone()
+
+                    if claimed:
+                        results[obj_name] = {
+                            "status":     "target_conflict",
+                            "claimed_by": claimed[0],
+                            "target":     stored_obj_name,
+                        }
+                        continue
+
                     cursor.execute("""
                         INSERT INTO [def].[ObjectDefinitions] (
                             source_definitions_id,
@@ -83,7 +114,7 @@ class ObjectGenerator(BaseMetadataGenerator):
                         1,
                         obj_type,
                     )
-                    results[obj_name] = "inserted"
+                    results[obj_name] = {"status": "inserted"}
 
         finally:
             conn.close()
@@ -91,8 +122,9 @@ class ObjectGenerator(BaseMetadataGenerator):
         return results
 
     def post_generate(self, results: dict):
-        inserted = [k for k, v in results.items() if v == "inserted"]
-        existing = [k for k, v in results.items() if v == "exists"]
+        inserted   = [k for k, v in results.items() if v["status"] == "inserted"]
+        existing   = [k for k, v in results.items() if v["status"] == "exists"]
+        conflicts  = [(k, v) for k, v in results.items() if v["status"] == "target_conflict"]
         target_schema = f"{self.source_def['short_name']}_{self.database_name}_{self.schema_name}".lower()
 
         if inserted:
@@ -104,6 +136,12 @@ class ObjectGenerator(BaseMetadataGenerator):
             print(f"  ⚠  Již existuje, přeskočeno ({len(existing)}):")
             for obj in existing:
                 print(f"     ~ {obj}")
+
+        if conflicts:
+            print(f"  ✗ Konflikt targetu ({len(conflicts)}):")
+            for obj, info in conflicts:
+                print(f"     - {obj} → target '{info['target']}' v {target_schema} už drží source '{info['claimed_by']}'")
+            print(f"     (přejmenuj target ručně, nebo objekt vynech ze --objects)")
 
         if self.objects_missing:
             print(f"  ✗ Nenalezeno ve zdroji ({len(self.objects_missing)}):")
