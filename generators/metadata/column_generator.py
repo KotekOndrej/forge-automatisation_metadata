@@ -225,7 +225,16 @@ class ColumnGenerator(BaseMetadataGenerator):
             print(f"  │  ✓ Nově vloženo   : {len(stats['inserted'])}")
             print(f"  │  ↺ Aktualizováno  : {len(stats['updated'])}")
 
-            if not has_pk:
+            if has_pk:
+                # PK sloupce v ordinal_position pořadí pro stabilní výpis (= jak
+                # je definuje zdroj). Display source case z INFO_SCHEMA, ne lowercase.
+                pk_cols = (
+                    obj_cols[obj_cols["is_primary_key"] == 1]
+                    .sort_values("ordinal_position")["column_name"]
+                    .tolist()
+                )
+                print(f"  │  ◇ Primární klíče: {', '.join(pk_cols)}")
+            else:
                 if obj_type == "view":
                     print(f"  │  ⚠  view – PK není definován, lze doplnit ručně v ColumnDefinitions")
                 else:
