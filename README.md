@@ -312,6 +312,7 @@ Metadata sloupců.
 | `default_data_type` | skript | datový typ po aplikaci mapování |
 | `custom_column_name` | uživatel | přejmenování sloupce v cíli |
 | `custom_data_type` | uživatel | přepsání datového typu v cíli |
+| `is_primary_key` | skript | server-truth z INFORMATION_SCHEMA.KEY_COLUMN_USAGE. Refresh při každém metadata runu — změna PK ve zdroji propadne do contractu (named constraint `pk_{model_name}`) i do `unique_key` v incremental dbt modelu. |
 | `is_active` | uživatel | zda se sloupec použije |
 | `is_deleted` | skript | sloupec zmizel ze zdrojové DB |
 
