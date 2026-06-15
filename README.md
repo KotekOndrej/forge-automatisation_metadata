@@ -81,9 +81,10 @@ D:\Programs\fabric_framework\scripts\add-to-path.ps1
 > Než je `forge` na PATH, jde volat plnou cestou: `D:\Programs\fabric_framework\bin\forge.cmd ...`.
 >
 > **`fatal: detected dubious ownership`** u jiného uživatele než toho, kdo klonoval: klon vlastní
-> instalující uživatel a git ostatním nedůvěřuje. Řeší to `add-to-path.ps1` (system-wide
-> `safe.directory`). Pokud běžel ještě bez tohoto kroku, spusť jako admin jednorázově:
-> `git config --system --add safe.directory D:/Programs/fabric_framework`.
+> instalující uživatel a git ostatním nedůvěřuje (týká se jen `forge --version` / `forge update`,
+> ne běžných generátorů). **`forge init` to řeší automaticky** — přidá install adresář do
+> per-user global git configu (bez admina). Pokud bys to potřeboval ručně, spusť pod svým účtem:
+> `git config --global --add safe.directory D:/Programs/fabric_framework`.
 > `forge update` potřebuje funkční git credentials k `framework` originu (Git Credential Manager / PAT).
 
 ### Per-user setup (každý uživatel jednou)
