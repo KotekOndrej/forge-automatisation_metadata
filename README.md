@@ -45,7 +45,79 @@ framework/
 
 ---
 
-## Setup pro nového vývojáře
+## Centrální instalace na PBITS (`forge`)
+
+Doporučený způsob pro sdílenou stanici **PBITS**: jedna instalace na `D:\Programs\fabric_framework`,
+ze které tool spouští **každý uživatel** přes globální příkaz `forge`. Žádné klonování per-vývojář,
+update na nejnovější verzi jedním příkazem.
+
+```
+D:\Programs\fabric_framework\        ← git clone framework repa (= install root)
+├── main.py, config\, generators\, templates\ ...   (versioned)
+├── bin\forge.cmd                    ← launcher na PATH
+├── scripts\install.ps1              ← bootstrap (venv + pip), bez admina
+├── scripts\add-to-path.ps1          ← přidá bin\ na Machine PATH (admin, jednou)
+├── scripts\update.ps1               ← `forge update`
+├── scripts\init-user.ps1            ← `forge init`
+├── .venv\                           ← venv (gitignored, přežije update)
+└── config\local.py                  ← fallback config (gitignored)
+```
+
+Per-user stav je **mimo** install adresář (přežije update): `%USERPROFILE%\.forge\local.py`
+(osobní cesty k dbt checkoutům) + `%USERPROFILE%\.azure` (`az login` cache).
+
+### Bootstrap (jednou na stanici)
+
+```powershell
+# 1) Klon + závislosti – bez admina (kdokoli s právem zápisu na D:)
+git clone https://1873mattoni@dev.azure.com/1873mattoni/fabric-dwh/_git/framework D:\Programs\fabric_framework
+D:\Programs\fabric_framework\scripts\install.ps1
+
+# 2) admin setup – PowerShell jako administrator (jednou):
+#    přidá forge na Machine PATH + nastaví git safe.directory (system) pro sdílený klon
+D:\Programs\fabric_framework\scripts\add-to-path.ps1
+```
+
+> Než je `forge` na PATH, jde volat plnou cestou: `D:\Programs\fabric_framework\bin\forge.cmd ...`.
+>
+> **`fatal: detected dubious ownership`** u jiného uživatele než toho, kdo klonoval: klon vlastní
+> instalující uživatel a git ostatním nedůvěřuje. Řeší to `add-to-path.ps1` (system-wide
+> `safe.directory`). Pokud běžel ještě bez tohoto kroku, spusť jako admin jednorázově:
+> `git config --system --add safe.directory D:/Programs/fabric_framework`.
+> `forge update` potřebuje funkční git credentials k `framework` originu (Git Credential Manager / PAT).
+
+### Per-user setup (každý uživatel jednou)
+
+```powershell
+forge init      # vytvoří %USERPROFILE%\.forge\local.py
+#               → uprav cestu k dbt-bronze, např. LOCAL_REPO_PATHS = {"bronze": r"D:\DBT\Mikulenka\fabric-dbt-bronze"}
+az login        # ~90 dní; žádný admin
+```
+
+> Metadata-only běhy (`--generators metadata`) `forge init` ani `local.py` **nepotřebují** –
+> config se načítá lazy, je potřeba až pro dbt generátory.
+
+### Běžné použití
+
+```powershell
+forge --source-id 3 --database L01_Stage --schema sap --objects Material --generators all
+forge --version       # vypíše nainstalovaný git SHA
+forge update          # stáhne nejnovější verzi + doinstaluje závislosti (bez admina, bez az login)
+```
+
+`forge update` aktualizuje na upstream **aktuálně checknuté větve** – během testu sleduje
+feature větev. Přepnutí na ostrý `main` (po merge) se v install adresáři udělá jednou:
+
+```powershell
+git -C D:\Programs\fabric_framework checkout main
+forge update          # od teď táhne origin/main
+```
+
+---
+
+## Setup pro nového vývojáře (dev clone, lokální vývoj)
+
+Pro práci na samotném frameworku (ne pro běžné používání – to řeší `forge` výše):
 
 ### 1. Instalace
 ```bash

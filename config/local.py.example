@@ -1,7 +1,14 @@
 # ============================================================
 # Per-developer konfigurace – GITIGNORED
 #
-# Setup pro nového vývojáře:
+# Kam tento soubor patří (config loader hledá v tomto pořadí):
+#   1) Centrální instalace (forge): %USERPROFILE%\.forge\local.py
+#      → založ přes `forge init` (zkopíruje tuhle šablonu) a uprav cesty.
+#        Soubor je mimo install adresář, takže ho `forge update` nepřepíše.
+#   2) Dev working clone (fallback): config/local.py
+#      → `Copy-Item config\local.py.example config\local.py` a uprav cesty.
+#
+# Setup pro nového vývojáře (dev clone):
 #   1) Zkopíruj tento soubor: config/local.py.example → config/local.py
 #   2) Uprav LOCAL_REPO_PATHS na své cesty
 #   3) Spusť `az login` jednou (cache drží ~90 dní)
