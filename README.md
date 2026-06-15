@@ -105,13 +105,15 @@ forge --version       # vypíše nainstalovaný git SHA
 forge update          # stáhne nejnovější verzi + doinstaluje závislosti (bez admina, bez az login)
 ```
 
-`forge update` aktualizuje na upstream **aktuálně checknuté větve** – během testu sleduje
-feature větev. Přepnutí na ostrý `main` (po merge) se v install adresáři udělá jednou:
+`forge update` aktualizuje na upstream **aktuálně checknuté větve**. Čerstvá instalace klonuje
+`main` (default branch), takže update standardně táhne `origin/main`.
 
-```powershell
-git -C D:\Programs\fabric_framework checkout main
-forge update          # od teď táhne origin/main
-```
+> Pokud byl install historicky naklonovaný na feature větvi, přepni ho na main jednou:
+> ```powershell
+> git -C D:\Programs\fabric_framework fetch origin
+> git -C D:\Programs\fabric_framework checkout main
+> forge update          # od teď táhne origin/main
+> ```
 
 ---
 
