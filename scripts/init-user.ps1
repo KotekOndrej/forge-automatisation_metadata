@@ -36,6 +36,30 @@ if (Test-Path $UserCfg) {
     Write-Host "[forge init] Vytvoreno: $UserCfg" -ForegroundColor Green
 }
 
+# --- git safe.directory (per-user, global) pro sdileny install ----
+# Sdileny klon v install adresari vlastni uzivatel, ktery instaloval.
+# Bez tohoto by git u OSTATNICH uzivatelu hlasil "dubious ownership"
+# a forge --version / forge update by spadlo. Global scope = cte ho
+# dany uzivatel vzdy, bez admina (spolehlivejsi nez system config).
+$rootFwd = $Root.Replace('\', '/')
+try {
+    $existing = & git config --global --get-all safe.directory
+    if ($LASTEXITCODE -ne 0) { $existing = @() }
+    $hasSafe = $false
+    foreach ($e in $existing) {
+        if ($e -eq $rootFwd -or $e -eq '*') { $hasSafe = $true; break }
+    }
+    if ($hasSafe) {
+        Write-Host "[forge init] git safe.directory uz nastaveno pro $rootFwd." -ForegroundColor Yellow
+    } else {
+        & git config --global --add safe.directory $rootFwd
+        Write-Host "[forge init] git safe.directory (global) pridano: $rootFwd" -ForegroundColor Green
+    }
+} catch {
+    Write-Host "[forge init] Pozor: git nenalezen, safe.directory nenastaveno." -ForegroundColor Yellow
+    Write-Host "             Po instalaci gitu spust: git config --global --add safe.directory $rootFwd"
+}
+
 Write-Host ""
 Write-Host "Dalsi kroky:"
 Write-Host "  1) Uprav cesty v:  $UserCfg"
