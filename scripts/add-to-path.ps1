@@ -1,9 +1,11 @@
 # ============================================================
-#  add-to-path.ps1 - prida forge na Machine PATH
+#  add-to-path.ps1 - admin setup centralni instalace (JEDNOU)
 # ============================================================
-#  Vyzaduje ADMINISTRATORA. Spousti se JEDNOU - pak je prikaz
-#  'forge' dostupny vsem uzivatelum stanice (po otevreni noveho
-#  shellu / re-loginu).
+#  Vyzaduje ADMINISTRATORA. Provede dve veci pro vsechny uzivatele:
+#    1) prida bin\ na Machine PATH -> prikaz 'forge' odkudkoli
+#    2) nastavi git safe.directory (system) na install adresar
+#       -> jinak git u jineho uzivatele nez vlastnika klonu hlasi
+#          "dubious ownership" a 'forge --version'/'forge update' spadne.
 #
 #  Pouziti (PowerShell jako administrator):
 #      D:\Programs\fabric_framework\scripts\add-to-path.ps1
@@ -42,6 +44,25 @@ if ($already) {
     [Environment]::SetEnvironmentVariable('Path', $newPath, 'Machine')
     Write-Host "[add-to-path] Pridano na Machine PATH: $BinDir" -ForegroundColor Green
     Write-Host "[add-to-path] Otevri NOVY shell, aby se zmena projevila." -ForegroundColor Cyan
+}
+
+# --- git safe.directory (system) pro sdileny klon ---------------
+# Repo vlastni uzivatel, ktery klonoval (install.ps1). Bez tohoto by
+# git u ostatnich uzivatelu hlasil "dubious ownership" a forge --version
+# / forge update by spadlo. System scope = plati pro vsechny uzivatele.
+$rootFwd = $Root.Replace('\', '/')
+$existing = & git config --system --get-all safe.directory
+if ($LASTEXITCODE -ne 0) { $existing = @() }
+$hasSafe = $false
+foreach ($e in $existing) {
+    if ($e -eq $rootFwd -or $e -eq '*') { $hasSafe = $true; break }
+}
+if ($hasSafe) {
+    Write-Host "[add-to-path] git safe.directory uz nastaveno pro $rootFwd." -ForegroundColor Yellow
+} else {
+    & git config --system --add safe.directory $rootFwd
+    if ($LASTEXITCODE -ne 0) { throw "git config --system safe.directory selhal (exit $LASTEXITCODE)." }
+    Write-Host "[add-to-path] git safe.directory (system) pridano: $rootFwd" -ForegroundColor Green
 }
 
 Write-Host ""

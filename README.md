@@ -73,11 +73,17 @@ Per-user stav je **mimo** install adresář (přežije update): `%USERPROFILE%\.
 git clone https://1873mattoni@dev.azure.com/1873mattoni/fabric-dwh/_git/framework D:\Programs\fabric_framework
 D:\Programs\fabric_framework\scripts\install.ps1
 
-# 2) forge na Machine PATH – PowerShell jako administrator (jednou)
+# 2) admin setup – PowerShell jako administrator (jednou):
+#    přidá forge na Machine PATH + nastaví git safe.directory (system) pro sdílený klon
 D:\Programs\fabric_framework\scripts\add-to-path.ps1
 ```
 
 > Než je `forge` na PATH, jde volat plnou cestou: `D:\Programs\fabric_framework\bin\forge.cmd ...`.
+>
+> **`fatal: detected dubious ownership`** u jiného uživatele než toho, kdo klonoval: klon vlastní
+> instalující uživatel a git ostatním nedůvěřuje. Řeší to `add-to-path.ps1` (system-wide
+> `safe.directory`). Pokud běžel ještě bez tohoto kroku, spusť jako admin jednorázově:
+> `git config --system --add safe.directory D:/Programs/fabric_framework`.
 > `forge update` potřebuje funkční git credentials k `framework` originu (Git Credential Manager / PAT).
 
 ### Per-user setup (každý uživatel jednou)
