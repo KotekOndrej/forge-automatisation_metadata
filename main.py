@@ -2,8 +2,8 @@ import argparse
 import sys
 from datetime import date
 
-from fabric.source_definition import load_source_definition, load_type_mappings, get_credentials
-from connectors import get_connector
+from fabric.source_definition import load_source_definition, load_type_mappings, get_credentials, is_lakehouse
+from connectors import get_connector, LakehouseRawConnector
 from config import get_target_config
 from generators.metadata.object_generator import ObjectGenerator
 from generators.metadata.column_generator import ColumnGenerator
@@ -13,6 +13,7 @@ from generators.dbt.source_generator    import DbtSourceGenerator
 from generators.dbt.project_generator   import DbtProjectGenerator
 from generators.dbt.selectors_generator import DbtBronzeSelectorsGenerator
 from generators.bucket.mapping_generator import BucketMappingGenerator
+from generators.bucket.ensure_generator  import BucketEnsureGenerator
 from fabric.active_objects             import load_active_object_groups
 
 
@@ -25,10 +26,12 @@ GENERATOR_MAP = {
     "dbt_contract":   ["DbtContractGenerator"],
     "dbt_source":     ["DbtSourceGenerator"],
     "dbt_project":    ["DbtProjectGenerator"],
+    "bucket_ensure":  ["BucketEnsureGenerator"],
     "bucket_mapping": ["BucketMappingGenerator"],
     "dbt_selectors":  ["DbtBronzeSelectorsGenerator"],
     "all":            [
         "ObjectGenerator", "ColumnGenerator",
+        "BucketEnsureGenerator",
         "BucketMappingGenerator",
         "DbtContractGenerator", "DbtSourceGenerator", "DbtModelGenerator", "DbtProjectGenerator",
         "DbtBronzeSelectorsGenerator",
@@ -44,6 +47,7 @@ AVAILABLE_GENERATORS = {
     "DbtProjectGenerator":         DbtProjectGenerator,
     "DbtBronzeSelectorsGenerator": DbtBronzeSelectorsGenerator,
     "BucketMappingGenerator":      BucketMappingGenerator,
+    "BucketEnsureGenerator":       BucketEnsureGenerator,
 }
 
 DBT_GENERATORS = {
@@ -91,30 +95,17 @@ args = parser.parse_args()
 if not args.source_id and not args.source_name:
     parser.error("Zadej alespoň --source-id nebo --source-name.")
 
-# --objects vs --all-active: právě jedno musí být zadáno (XOR).
+# --objects a --all-active nelze kombinovat. Požadavek "aspoň jedno" (resp. povinné
+# --database/--objects u klasického režimu) se vynucuje AŽ po načtení source_def –
+# API/Lakehouse zdroje berou scope z connection_json.endpoints a --objects nemají.
 if args.objects and args.all_active:
     parser.error("--objects a --all-active nelze kombinovat.")
-if not args.objects and not args.all_active:
-    parser.error("Zadej buď --objects (klasický režim), nebo --all-active (regenerace z def.ObjectDefinitions).")
 
 source_id     = args.source_id
 source_name   = args.source_name
 database_name = args.database
 schema_name   = args.schema
-
-if args.all_active:
-    # Scope: source je povinný (řeší se výše), database/schema jsou wildcards pokud None.
-    # object_list naplníme po načtení source_def z def.ObjectDefinitions.
-    object_list = []
-else:
-    # Klasický režim: --database povinný, --schema default 'dbo', --objects povinný.
-    if not database_name:
-        parser.error("--database je povinný bez --all-active.")
-    if schema_name is None:
-        schema_name = "dbo"
-    object_list = [o.strip() for o in args.objects.split(",") if o.strip()]
-    if not object_list:
-        parser.error("--objects nesmí být prázdný.")
+object_list   = [o.strip() for o in args.objects.split(",") if o.strip()] if args.objects else []
 
 # Výběr generátorů
 requested_keys  = [k.strip() for k in args.generators.split(",")]
@@ -138,11 +129,15 @@ for name in unavailable:
 # by ve smyčce po (db, schema) jen překážela). Pro metadata refresh slouží klasický
 # režim s --objects.
 if args.all_active:
-    skipped_metadata = [n for n in generator_names if n in METADATA_GENERATORS]
-    if skipped_metadata:
-        print(f"  ⚠  --all-active vynechává metadata generátory: {', '.join(skipped_metadata)}")
-        print(f"     (pro on-prem introspekci a metadata refresh použij --objects)")
-    generator_names = [n for n in generator_names if n not in METADATA_GENERATORS]
+    # --all-active je regenerace dbt artefaktů: přeskoč metadata generátory (on-prem
+    # introspekce) i BucketEnsureGenerator (zakládání bucketů je interaktivní a patří
+    # do klasického režimu s --objects, ne do hromadné regenerace).
+    all_active_skip  = METADATA_GENERATORS | {"BucketEnsureGenerator"}
+    skipped          = [n for n in generator_names if n in all_active_skip]
+    if skipped:
+        print(f"  ⚠  --all-active vynechává: {', '.join(skipped)}")
+        print(f"     (metadata refresh i zakládání bucketů dělej klasickým režimem s --objects)")
+    generator_names = [n for n in generator_names if n not in all_active_skip]
 
 if not generator_names:
     parser.error("Po filtraci nezbyly žádné generátory ke spuštění.")
@@ -179,6 +174,52 @@ if args.git is not None:
 # ============================================================
 # Hlavní orchestrace
 # ============================================================
+
+# 1. Načtení SourceDefinition (potřebujeme ho k rozlišení SQL vs API/Lakehouse scope)
+print("\n[ INIT ] Načítám konfiguraci zdroje...")
+source_def    = load_source_definition(source_id=source_id, source_name=source_name)
+source_type   = source_def["source_type_name"]
+is_lowercase  = bool(source_def["is_lowercase"])
+type_mappings = load_type_mappings(source_def["source_type_id"])
+credentials   = get_credentials(source_def)
+lakehouse     = is_lakehouse(source_def)
+connector     = LakehouseRawConnector() if lakehouse else get_connector(source_type)
+
+# Scope (database/schema/objekty): SQL bere z CLI, API/Lakehouse z connection_json.
+if lakehouse:
+    if args.all_active:
+        parser.error("--all-active není podporováno pro API/Lakehouse zdroje "
+                     "(scope se bere z connection_json.endpoints).")
+    if args.objects or args.database or args.schema:
+        print("  ℹ  API/Lakehouse zdroj: --database/--schema/--objects se ignorují — "
+              "scope (db, schema, objekty) se bere z connection_json.")
+    object_list   = list(credentials.get("endpoints") or [])
+    database_name = credentials.get("lakehouse_database")
+    schema_name   = credentials.get("lakehouse_schema")
+    if not object_list:
+        parser.error("API/Lakehouse zdroj nemá v connection_json vyplněné 'endpoints'.")
+    if not database_name or not schema_name:
+        parser.error("API/Lakehouse zdroj potřebuje v connection_json 'lakehouse_database' a 'lakehouse_schema'.")
+else:
+    # Klasický SQL režim: teď vynutit požadavky (odložené z fáze parsování argů).
+    if not args.all_active:
+        if not database_name:
+            parser.error("--database je povinný bez --all-active.")
+        if schema_name is None:
+            schema_name = "dbo"
+        if not object_list:
+            parser.error("Zadej buď --objects (klasický režim), nebo --all-active (regenerace z def.ObjectDefinitions).")
+
+print(f"  → {source_def['source_name']} | typ: {source_type} | "
+      f"format: {source_def.get('format_type') or 'SQL'} | is_lowercase: {is_lowercase}")
+print(f"  → {len(type_mappings)} mapování datových typů načteno")
+if lakehouse:
+    print(f"  → Lakehouse: {credentials.get('sql_endpoint')} / {credentials.get('lakehouse_database')}")
+else:
+    print(f"  → {credentials.get('server')}:{credentials.get('port')}")
+
+
+# 2. Banner
 print("=" * 60)
 print("ON-PREM DB INTROSPECTION & DBT GENERATOR")
 print("=" * 60)
@@ -202,27 +243,13 @@ if has_dbt_generators:
 print("─" * 60)
 
 
-# 1. Git pull – per target vybraný v --git
+# 3. Git pull – per target vybraný v --git
 if git_targets:
     print("\n[ GIT ] Připravuji repozitáře (pull/clone)...")
     from git.devops_client import pull_or_clone
     for t in git_targets:
         print(f"  ── target: {t}")
         pull_or_clone(target_configs[t])
-
-
-# 2. Načtení SourceDefinition
-print("\n[ INIT ] Načítám konfiguraci zdroje...")
-source_def    = load_source_definition(source_id=source_id, source_name=source_name)
-source_type   = source_def["source_type_name"]
-is_lowercase  = bool(source_def["is_lowercase"])
-type_mappings = load_type_mappings(source_def["source_type_id"])
-credentials   = get_credentials(source_def)
-connector     = get_connector(source_type)
-
-print(f"  → {source_def['source_name']} | typ: {source_type} | is_lowercase: {is_lowercase}")
-print(f"  → {len(type_mappings)} mapování datových typů načteno")
-print(f"  → {credentials['server']}:{credentials.get('port')}")
 
 # Vyřeš feature branch pro --git (potřebuje source_def["short_name"]).
 # Git je v --all-active zakázán, takže database_name/schema_name jsou v této větvi zaručené.
@@ -300,6 +327,15 @@ for group_db, group_schema, group_objects in groups:
             object_generator = g
         elif name == "ColumnGenerator":
             g = cls(**metadata_kwargs, df_objects=None)
+        elif name == "BucketEnsureGenerator":
+            # Interaktivní založení bucketu. Píše do def.BucketInfo (Fabric SQL), žádný
+            # dbt target. V --all-active read-only (allow_create=False).
+            g = cls(
+                source_def    = source_def,
+                database_name = group_db,
+                schema_name   = group_schema,
+                allow_create  = not args.all_active,
+            )
         elif name == "BucketMappingGenerator":
             # Píše do Fabric SQL DB (load.BucketMapping), žádný dbt target, žádný output_path.
             # Nedědí z BaseDbtGenerator, takže type_mappings ho nezajímá.
