@@ -16,9 +16,12 @@ REM ============================================================
 setlocal
 set "ROOT=%~dp0.."
 
-if /I "%~1"=="update"    ( powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\update.ps1"    & exit /b %errorlevel% )
-if /I "%~1"=="init"      ( powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\init-user.ps1" & exit /b %errorlevel% )
-if /I "%~1"=="--version" ( git -C "%ROOT%" rev-parse --short HEAD & exit /b %errorlevel% )
+REM Subcommandy pres goto: 'exit /b %errorlevel%' primo v ( ) bloku by se
+REM expandoval v parse-time (vzdy 0) a exit /b bez argumentu se pres cmd /c
+REM nepropaguje. Na samostatnem radku za prikazem je hodnota spravna.
+if /I "%~1"=="update"    goto :update
+if /I "%~1"=="init"      goto :init
+if /I "%~1"=="--version" goto :version
 
 if not exist "%ROOT%\.venv\Scripts\python.exe" (
     echo [forge] venv nenalezen: "%ROOT%\.venv"
@@ -27,4 +30,16 @@ if not exist "%ROOT%\.venv\Scripts\python.exe" (
 )
 
 "%ROOT%\.venv\Scripts\python.exe" "%ROOT%\main.py" %*
+exit /b %errorlevel%
+
+:update
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\update.ps1"
+exit /b %errorlevel%
+
+:init
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\init-user.ps1"
+exit /b %errorlevel%
+
+:version
+git -C "%ROOT%" rev-parse --short HEAD
 exit /b %errorlevel%

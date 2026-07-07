@@ -9,9 +9,11 @@ def load_source_definition(source_id: int = None, source_name: str = None) -> di
     Povinné: source_id nebo source_name.
     """
     if source_id is not None:
-        where_clause = f"sd.source_definitions_id = {source_id}"
+        where_clause = "sd.source_definitions_id = ?"
+        params = (source_id,)
     elif source_name is not None:
-        where_clause = f"sd.source_name = '{source_name}'"
+        where_clause = "sd.source_name = ?"
+        params = (source_name,)
     else:
         raise ValueError("Zadej source_id nebo source_name.")
 
@@ -34,7 +36,7 @@ def load_source_definition(source_id: int = None, source_name: str = None) -> di
     conn = get_fabric_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute(query)
+        cursor.execute(query, *params)
         row = cursor.fetchone()
         if row is None:
             raise ValueError(f"Zdroj nenalezen: source_id={source_id}, source_name={source_name}")
@@ -51,15 +53,15 @@ def load_type_mappings(source_type_id: int) -> dict:
     use_precision=1 → zachovat délku/přesnost ze zdroje (default)
     use_precision=0 → použít jen cílový typ bez přesnosti (např. int → bigint, ne bigint(10,0))
     """
-    query = f"""
+    query = """
         SELECT source_data_type, target_data_type, use_precision
         FROM [def].[DataTypeMapping]
-        WHERE source_type_id = {source_type_id}
+        WHERE source_type_id = ?
     """
     conn = get_fabric_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute(query)
+        cursor.execute(query, source_type_id)
         return {
             row[0].lower(): {"target": row[1], "use_precision": int(row[2])}
             for row in cursor.fetchall()

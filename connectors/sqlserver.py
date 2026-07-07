@@ -3,13 +3,10 @@ from connectors.base import BaseConnector
 
 class SqlServerConnector(BaseConnector):
 
-    @property
-    def default_port(self) -> int:
-        return 1433
-
     def build_connection_string(self, credentials: dict, database_name: str) -> str:
         server    = credentials["server"]
-        port      = credentials.get("port", self.default_port)
+        # port plní vždy get_credentials (fabric.source_definition._default_port)
+        port      = credentials["port"]
         auth_type = credentials.get("auth_type", "sql").lower()
 
         if auth_type == "windows":

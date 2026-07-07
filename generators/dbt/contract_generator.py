@@ -1,8 +1,8 @@
-import os
 from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
 
 from generators.base import BaseDbtGenerator
+from utils.naming import bronze_model_name, staging_bronze_dir
 
 TEMPLATES_DIR = Path(__file__).parent.parent.parent / "templates"
 
@@ -19,10 +19,6 @@ class DbtContractGenerator(BaseDbtGenerator):
         effective_column_name = COALESCE(custom_column_name, default_column_name)
         effective_data_type   = COALESCE(custom_data_type,   default_data_type)
     """
-
-    @property
-    def output_filename(self) -> str:
-        return "dbt_contract.yml.j2"
 
     def generate(self) -> dict:
         env      = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)), trim_blocks=True, lstrip_blocks=True)
@@ -57,8 +53,7 @@ class DbtContractGenerator(BaseDbtGenerator):
             source_short = self.source_def["short_name"].lower()
             db           = self.database_name.lower()
             schema       = self.schema_name.lower()
-            table        = obj_dict["target_table_name"].lower()
-            model_name   = f"stg_{table}_{db}_{schema}"
+            model_name   = bronze_model_name(obj_dict["target_table_name"], db, schema)
 
             # Připrav sloupce – COALESCE(custom, default)
             columns = []
@@ -86,7 +81,7 @@ class DbtContractGenerator(BaseDbtGenerator):
             )
 
             # Cílová složka
-            output_dir = Path(self.output_path) / "models" / "staging_bronze" / source_short / db / schema
+            output_dir = staging_bronze_dir(self.output_path, source_short, db, schema)
             output_dir.mkdir(parents=True, exist_ok=True)
 
             output_file = output_dir / f"{model_name}.yml"

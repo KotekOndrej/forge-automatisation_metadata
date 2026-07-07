@@ -1,6 +1,6 @@
-import pandas as pd
 from generators.base import BaseMetadataGenerator
 from fabric.connection import get_fabric_connection
+from utils.naming import bronze_target_schema
 from utils.type_formatter import normalize_name, normalize_object_type
 
 
@@ -14,14 +14,14 @@ class ObjectGenerator(BaseMetadataGenerator):
         query      = self.connector.get_object_query(self.schema_name, self.object_list, self.is_lowercase)
         df_objects = self.connector.run_query(conn_str, query)
 
-        self.df_objects     = df_objects
-        self.objects_missing = [
-            o for o in self.object_list
-            if normalize_name(o, self.is_lowercase) not in [x.lower() for x in df_objects["object_name"].tolist()]
-        ]
+        self.df_objects = df_objects
+        # Case-insensitive na obou stranách – zdroj s is_lowercase=0 vrací původní
+        # case a rovnat ho proti lowercased názvům by dávalo false-positive.
+        found_names = {x.lower() for x in df_objects["object_name"]}
+        self.objects_missing = [o for o in self.object_list if o.lower() not in found_names]
 
         results       = {}
-        target_schema = f"{self.source_def['short_name']}_{self.database_name}_{self.schema_name}".lower()
+        target_schema = bronze_target_schema(self.source_def["short_name"], self.database_name, self.schema_name)
 
         conn = get_fabric_connection(write=True)
         try:
@@ -125,7 +125,7 @@ class ObjectGenerator(BaseMetadataGenerator):
         inserted   = [k for k, v in results.items() if v["status"] == "inserted"]
         existing   = [k for k, v in results.items() if v["status"] == "exists"]
         conflicts  = [(k, v) for k, v in results.items() if v["status"] == "target_conflict"]
-        target_schema = f"{self.source_def['short_name']}_{self.database_name}_{self.schema_name}".lower()
+        target_schema = bronze_target_schema(self.source_def["short_name"], self.database_name, self.schema_name)
 
         if inserted:
             print(f"  ✓ Nově vloženo ({len(inserted)}):")

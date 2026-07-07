@@ -319,7 +319,7 @@ for group_db, group_schema, group_objects in groups:
         results.append((g, ok))
 
 
-# 6. Git commit + push – per target vybraný v --git, jen pokud generátory daného targetu uspěly
+# 5. Git commit + push – per target vybraný v --git, jen pokud generátory daného targetu uspěly
 if git_targets:
     from git.devops_client import commit_and_push
 
@@ -342,7 +342,7 @@ if git_targets:
         commit_and_push(target_configs[t], feature_branch, commit_msg)
 
 
-# 7. Závěrečný report
+# 6. Závěrečný report
 print("\n" + "=" * 60)
 print("VÝSLEDKY")
 print("=" * 60)

@@ -1,5 +1,9 @@
 from abc import ABC, abstractmethod
 
+import pandas as pd
+
+from fabric.connection import get_fabric_connection
+
 
 class BaseGenerator(ABC):
     """
@@ -10,7 +14,6 @@ class BaseGenerator(ABC):
     def __init__(self, source_def: dict):
         self.source_def = source_def
         self.name       = self.__class__.__name__
-        self.errors     = []
         self.result     = None
 
     def run(self) -> bool:
@@ -28,6 +31,8 @@ class BaseGenerator(ABC):
         except Exception as e:
             self.on_error(e)
             return False
+        finally:
+            self.cleanup()
 
     @abstractmethod
     def generate(self):
@@ -47,10 +52,13 @@ class BaseGenerator(ABC):
         """Report po generování. Volitelné přepsání."""
         pass
 
+    def cleanup(self):
+        """Úklid po běhu – volá se vždy, i po chybě. Volitelné přepsání."""
+        pass
+
     def on_error(self, error: Exception):
         """Zpracování chyby. Volitelné přepsání."""
         print(f"  ✗ [{self.name}] Chyba: {error}")
-        self.errors.append(error)
 
 
 class BaseMetadataGenerator(BaseGenerator):
@@ -115,73 +123,70 @@ class BaseDbtGenerator(BaseGenerator):
         self.schema_name   = schema_name
         self.output_path   = output_path
         self.type_mappings = type_mappings or {}
-
-    @property
-    @abstractmethod
-    def output_filename(self) -> str:
-        """Název výstupního souboru."""
-        ...
+        self._meta_conn    = None
 
     def validate(self):
         if not self.object_list:
             raise ValueError("object_list nesmí být prázdný.")
 
+    def cleanup(self):
+        if self._meta_conn is not None:
+            self._meta_conn.close()
+            self._meta_conn = None
+
     def _load_metadata(self, object_name: str) -> tuple:
         """
         Načte ObjectDefinition + ColumnDefinitions z Fabric SQL DB.
         Vrací (object_row, columns_df).
+
+        Spojení se otevře při prvním volání a sdílí se pro celý běh
+        generátoru (N objektů = 1 spojení). Zavírá ho cleanup() v run().
         """
-        import pandas as pd
-        from fabric.connection import get_fabric_connection
+        if self._meta_conn is None:
+            self._meta_conn = get_fabric_connection()
+        cursor = self._meta_conn.cursor()
 
-        conn = get_fabric_connection()
-        try:
-            cursor = conn.cursor()
-
-            # ObjectDefinition
-            cursor.execute("""
-                SELECT od.*
-                FROM [def].[ObjectDefinitions] od
-                JOIN [def].[SourceDefinitions] sd ON sd.source_definitions_id = od.source_definitions_id
-                WHERE od.source_definitions_id = ?
-                  AND od.source_db_name        = ?
-                  AND od.source_schema_name    = ?
-                  AND LOWER(od.source_table_name) = LOWER(?)
-            """,
-                self.source_def["source_definitions_id"],
-                self.database_name.lower(),
-                self.schema_name.lower(),
-                object_name,
+        # ObjectDefinition
+        cursor.execute("""
+            SELECT od.*
+            FROM [def].[ObjectDefinitions] od
+            JOIN [def].[SourceDefinitions] sd ON sd.source_definitions_id = od.source_definitions_id
+            WHERE od.source_definitions_id = ?
+              AND od.source_db_name        = ?
+              AND od.source_schema_name    = ?
+              AND LOWER(od.source_table_name) = LOWER(?)
+        """,
+            self.source_def["source_definitions_id"],
+            self.database_name.lower(),
+            self.schema_name.lower(),
+            object_name,
+        )
+        obj_row = cursor.fetchone()
+        if obj_row is None:
+            raise ValueError(
+                f"Objekt '{object_name}' nenalezen v ObjectDefinitions. "
+                f"Spusť nejdřív metadata generátor."
             )
-            obj_row = cursor.fetchone()
-            if obj_row is None:
-                raise ValueError(
-                    f"Objekt '{object_name}' nenalezen v ObjectDefinitions. "
-                    f"Spusť nejdřív metadata generátor."
-                )
-            obj_columns  = [col[0] for col in cursor.description]
-            obj_dict     = dict(zip(obj_columns, obj_row))
+        obj_columns  = [col[0] for col in cursor.description]
+        obj_dict     = dict(zip(obj_columns, obj_row))
 
-            # ColumnDefinitions
-            cursor.execute("""
-                SELECT column_id, source_column_name, ordinal_position,
-                    source_data_type, formatted_data_type,
-                    default_column_name, default_data_type,
-                    custom_column_name, custom_data_type,
-                    max_length, precision, scale,
-                    is_nullable, is_primary_key, default_value, column_description
-                FROM [def].[ColumnDefinitions]
-                WHERE object_id = ?
-                  AND is_active  = 1
-                  AND is_deleted = 0
-                ORDER BY ordinal_position
-            """, obj_dict["object_id"])
+        # ColumnDefinitions
+        cursor.execute("""
+            SELECT column_id, source_column_name, ordinal_position,
+                source_data_type, formatted_data_type,
+                default_column_name, default_data_type,
+                custom_column_name, custom_data_type,
+                max_length, precision, scale,
+                is_nullable, is_primary_key, default_value, column_description
+            FROM [def].[ColumnDefinitions]
+            WHERE object_id = ?
+              AND is_active  = 1
+              AND is_deleted = 0
+            ORDER BY ordinal_position
+        """, obj_dict["object_id"])
 
-            col_rows    = cursor.fetchall()
-            col_columns = [col[0] for col in cursor.description]
-            cols_df     = pd.DataFrame([dict(zip(col_columns, r)) for r in col_rows])
+        col_rows    = cursor.fetchall()
+        col_columns = [col[0] for col in cursor.description]
+        cols_df     = pd.DataFrame([dict(zip(col_columns, r)) for r in col_rows])
 
-            return obj_dict, cols_df
-
-        finally:
-            conn.close()
+        return obj_dict, cols_df

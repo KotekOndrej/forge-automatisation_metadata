@@ -5,9 +5,9 @@
 #  pripadne nove zavislosti. NEvyzaduje admina ani 'az login'.
 #
 #  - Reset na upstream aktualni vetve ('@{u}'), NE hardcoded main.
-#    -> Testovaci install bezi na feature/project-wrapper a tahne ji.
-#    -> Az po merge do main staci JEDNOU: git checkout main
-#       a od te chvile update tahne origin/main (bez upravy skriptu).
+#    -> Standardni install je na main a tahne origin/main.
+#    -> Install docasne prepnuty na feature vetev tahne tu svou;
+#       zpet staci JEDNOU: git checkout main (bez upravy skriptu).
 #  - Gitignored .venv a config\local.py zustavaji zachovane.
 #
 #  Pouziti:

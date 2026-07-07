@@ -8,12 +8,6 @@ class BaseConnector(ABC):
     Každý nový zdroj musí implementovat tyto metody.
     """
 
-    @property
-    @abstractmethod
-    def default_port(self) -> int:
-        """Výchozí port pro daný typ DB."""
-        ...
-
     @abstractmethod
     def build_connection_string(self, credentials: dict, database_name: str) -> str:
         """Sestaví pyodbc connection string."""

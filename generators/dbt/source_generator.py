@@ -2,6 +2,7 @@ import yaml
 from pathlib import Path
 
 from generators.base import BaseDbtGenerator
+from utils.naming import bronze_target_schema, staging_bronze_dir
 
 
 class DbtSourceGenerator(BaseDbtGenerator):
@@ -20,10 +21,6 @@ class DbtSourceGenerator(BaseDbtGenerator):
         {output_path}/models/staging_bronze/{source_short}/{database}/{schema}/
             _sources.yml
     """
-
-    @property
-    def output_filename(self) -> str:
-        return "_sources.yml"
 
     def generate(self) -> dict:
         # Ověření existence + sběr table names.
@@ -55,10 +52,10 @@ class DbtSourceGenerator(BaseDbtGenerator):
         source_short  = self.source_def["short_name"].lower()
         db            = self.database_name.lower()
         schema        = self.schema_name.lower()
-        target_schema = f"{source_short}_{db}_{schema}"
+        target_schema = bronze_target_schema(source_short, db, schema)
         source_name   = f"lh_raw_{target_schema}"
 
-        output_dir = Path(self.output_path) / "models" / "staging_bronze" / source_short / db / schema
+        output_dir = staging_bronze_dir(self.output_path, source_short, db, schema)
         output_dir.mkdir(parents=True, exist_ok=True)
         output_file = output_dir / "_sources.yml"
 
