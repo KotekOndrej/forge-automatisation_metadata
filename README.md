@@ -9,8 +9,13 @@ Python nástroj pro automatickou introspekci on-premise databází, ukládání 
 ```
 framework/
 ├── main.py                        # CLI, orchestrace, výběr generátorů
-├── auth.py                        # Sdílená Azure AD autentizace (AzureCliCredential)
+├── auth.py                        # Sdílená Azure AD autentizace (AzureCliCredential + browser fallback)
 ├── requirements.txt
+│
+├── bin/
+│   └── forge.cmd                  # Globální launcher pro centrální instalaci
+│
+├── scripts/                       # install / update / init-user / add-to-path (forge)
 │
 ├── config/                        # Konfigurace
 │   ├── shared.py                  # Sdílené identifikátory (committed)
@@ -32,7 +37,8 @@ framework/
 ├── generators/
 │   ├── base.py
 │   ├── metadata/                  # ObjectGenerator, ColumnGenerator
-│   └── dbt/                       # ContractGenerator, ModelGenerator, SourceGenerator, ProjectGenerator
+│   ├── dbt/                       # Contract, Model, Source, Project, BronzeSelectors generátory
+│   └── bucket/                    # BucketMappingGenerator (load.BucketMapping pro S2R ingest)
 │
 ├── templates/                     # Jinja2 šablony pro dbt
 │
@@ -40,6 +46,7 @@ framework/
 │   └── devops_client.py           # Git pull/commit/push proti Azure DevOps
 │
 └── utils/
+    ├── naming.py                  # Bronze naming konvence (model, target schema, cesty)
     └── type_formatter.py
 ```
 
@@ -65,6 +72,7 @@ D:\Programs\fabric_framework\        ← git clone framework repa (= install roo
 
 Per-user stav je **mimo** install adresář (přežije update): `%USERPROFILE%\.forge\local.py`
 (osobní cesty k dbt checkoutům) + `%USERPROFILE%\.azure` (`az login` cache).
+Umístění `.forge` adresáře jde přebít env proměnnou `FORGE_CONFIG_DIR`.
 
 ### Bootstrap (jednou na stanici)
 
@@ -412,7 +420,7 @@ schedule = jedna sada objektů, která se v daném okamžiku načítá/transform
 |---|---|---|
 | `bucket_id` | DB | Autoinkrement, hlavní identifikátor (číslo, používá se i ve jménu dbt selectoru). |
 | `bucket_label` | uživatel | Čitelný název pro lidi. |
-| `bucket_code` | uživatel | Stabilní kód (UNIQUE, např. `S3_L01_STAGE_SAP`). `DEFAULT` má speciální sémantiku – fallback bucket. |
+| `bucket_code` | uživatel | Stabilní kód (UNIQUE, např. `S3_L01_STAGE_SAP`). `DEFAULT` má speciální sémantiku – připojuje se každému objektu navíc (full-refresh / safety net). |
 | `source_definitions_id` | uživatel | NULL = bucket není vázaný na konkrétní zdroj. Plnit pro běžné per-source buckety. |
 | `source_database_name` | uživatel | NULL = celý zdroj. Vyplnit pro bucket vázaný na konkrétní DB. |
 | `source_schema_name` | uživatel | NULL = celá DB. Vyplnit pro per-schema bucket. |
@@ -463,6 +471,8 @@ může být v různých bucketech (M:N), ale v rámci jednoho bucketu jednou.
 2. **Spustit `bucket_mapping` generátor** – tool podle kritérií v BucketInfo
    přiřadí každý objekt do matching bucketu/ů a zapíše do `load.BucketMapping`
    **jeden raw řádek** per (bucket × object) s `object_type='TABLE'` a `target_layer='raw'`.
+   Bucket s `bucket_code='DEFAULT'` (pokud existuje) se **připojí ke každému objektu
+   navíc** – slouží jako full-refresh / disaster-recovery selector pokrývající všechno.
    Tahle tabulka řídí S2R ingest pipeline ve Fabricu.
 3. **Spustit `dbt_selectors` generátor** – přečte raw řádky z BucketMapping,
    joinem s `def.ObjectDefinitions` odvodí jména bronze modelů
@@ -485,11 +495,15 @@ krátký a `bucket_code` predikovatelný napříč zdroji.
 
 Generator pro každý objekt sestaví trojici `(source_id, db, schema)` z CLI argumentů a v `def.BucketInfo` najde aktivní buckety, kde:
 
-- `bucket_code <> 'DEFAULT'` (DEFAULT se řeší až jako fallback),
+- `bucket_code <> 'DEFAULT'` (DEFAULT se z matchingu vynechává – připojuje se každému objektu navíc, viz níž),
 - **alespoň jedno** z `source_definitions_id` / `source_database_name` / `source_schema_name` je NOT NULL (jinak by se bucket "matchoval na všechno"),
 - a každé NOT NULL kritérium sedí na aktuální trojici. `NULL` v kritériu = wildcard pro daný rozměr.
 
-**Všechny** matchnuté buckety dostanou raw řádek (M:N). Pokud query vrátí 0, generator použije bucket s `bucket_code='DEFAULT'`. Bez DEFAULT bucketu se objekt přeskočí s varováním.
+**Všechny** matchnuté buckety dostanou raw řádek (M:N). Bucket s `bucket_code='DEFAULT'`
+se navíc **připojí vždy** (full-refresh / disaster-recovery selector musí pokrývat všechny
+objekty). Pokud explicit match nic nevrátí, je DEFAULT jediný přiřazený bucket a běh to
+reportuje jako `[DEFAULT fallback]`. Bez explicit matche a bez DEFAULT bucketu se objekt
+přeskočí s varováním.
 
 ### Příklad matchingu
 
@@ -497,7 +511,7 @@ Pro CLI `--source-id 3 --database L01_Stage --schema Horeca --objects Customer` 
 
 | Bucket | source_id | db | schema | Vyhodnocení |
 |---|---|---|---|---|
-| `DEFAULT` | NULL | NULL | NULL | vyloučen (bucket_code='DEFAULT') |
+| `DEFAULT` | NULL | NULL | NULL | vyloučen z matchingu, ale **připojí se vždy navíc** |
 | `L10_Core` | 3 | `L10_Core` | NULL | source_id sedí, ale db `L10_Core` ≠ `L01_Stage` → **ne** |
 | `L01_Stage_Horeca` | 3 | `L01_Stage` | `Horeca` | všechno sedí → **ano** |
 | `L01_Stage` (hypotetický per-DB) | 3 | `L01_Stage` | NULL | source_id sedí, db sedí, schema NULL = wildcard → **ano** |
@@ -510,25 +524,25 @@ Generátor vrací různé hlášky podle toho, jak match dopadl. Tady jsou všec
 
 **Scénář A — happy path, jeden matching bucket**
 
-CLI: `--objects Customer --generators bucket_mapping`. V DB existuje bucket 7 (`L01_Stage_Horeca`) s kritérii sedícími na CLI.
+CLI: `--objects Customer --generators bucket_mapping`. V DB existuje bucket 7 (`L01_Stage_Horeca`) s kritérii sedícími na CLI a DEFAULT bucket s id 1.
 
 ```
 [ BucketMappingGenerator ] Spouštím...
-  ✓ Customer (object_id=124) → bucket_id [7]  (inserted=1, updated=0)
+  ✓ Customer (object_id=124) → bucket_id [7, 1]  (inserted=2, updated=0)
 ```
 
-Čteno: objekt `Customer` má v `def.ObjectDefinitions` `object_id=124`, byl zapsán do bucketu 7, vznikl jeden nový řádek (`inserted=1`), žádný existující řádek se neupdatoval (`updated=0`).
+Čteno: objekt `Customer` má v `def.ObjectDefinitions` `object_id=124`, byl zapsán do bucketu 7 **a navíc do DEFAULT bucketu 1** (ten se připojuje ke každému objektu vždy, pokud existuje). Vznikly dva nové řádky (`inserted=2`), žádný existující řádek se neupdatoval (`updated=0`). Kdyby DEFAULT bucket v DB nebyl, výstup by byl jen `[7]`.
 
 **Scénář B — happy path, víc matching bucketů (M:N)**
 
-Vedle bucketu 7 (per-schema) existuje i bucket 8 (per-DB, `L01_Stage` s `schema=NULL`). Customer matchne oba:
+Vedle bucketu 7 (per-schema) existuje i bucket 8 (per-DB, `L01_Stage` s `schema=NULL`). Customer matchne oba (+ DEFAULT):
 
 ```
 [ BucketMappingGenerator ] Spouštím...
-  ✓ Customer (object_id=124) → bucket_id [7, 8]  (inserted=1, updated=1)
+  ✓ Customer (object_id=124) → bucket_id [7, 8, 1]  (inserted=2, updated=1)
 ```
 
-`inserted=1, updated=1` znamená, že v jednom z bucketů Customer už byl (mapping se aktualizoval — refresh `generated_at`, reaktivace pokud byl `active_flag=0`), v druhém ne (vznikl nový řádek). UPSERT logika; tool si nepamatuje, který je který, jen sčítá.
+`inserted=2, updated=1` znamená, že v jednom z bucketů Customer už byl (mapping se aktualizoval — refresh `generated_at`, reaktivace pokud byl `active_flag=0`), ve zbylých ne (vznikly nové řádky). UPSERT logika; tool si nepamatuje, který je který, jen sčítá.
 
 **Scénář C — DEFAULT fallback (žádný explicit match)**
 
@@ -645,7 +659,7 @@ Contract šablona (`dbt_contract.yml.j2`) tohle nepotřebuje – renderuje se kl
 | Proměnná | Obsah |
 |----------|-------|
 | `source_name` | `lh_raw_{target_schema}` (zdroj v dbt) |
-| `table_name` | `target_table_name` (lowercased, sedí na LH_Raw) |
+| `table_name` | `target_table_name` z metadata registru (standardně už lowercase, sedí na LH_Raw) |
 | `write_mode` | `full` / `increment` |
 | `unique_key` | List PK sloupců pro merge, např. `['id', 'version']` (jen u `increment`) |
 | `source_columns` | Hotový SELECT seznam s aliasy (custom > default) |
@@ -761,5 +775,5 @@ Model šablony **musí** obsahovat řádek:
 ## Přidání nového generátoru
 
 1. Vytvoř `generators/dbt/{name}_generator.py` – zděď `BaseDbtGenerator`.
-2. Implementuj `generate()`, `validate()`, `output_filename`.
+2. Implementuj `generate()` (a případně přepiš `validate()` / `post_generate()`).
 3. Registruj v `main.py` v `AVAILABLE_GENERATORS` a `GENERATOR_MAP`.
