@@ -1,9 +1,11 @@
 from connectors.base import BaseConnector
 from connectors.sqlserver import SqlServerConnector
+from connectors.lakehouse_raw import LakehouseRawConnector
 
 
 CONNECTOR_MAP: dict[str, type[BaseConnector]] = {
     "sqlserver":  SqlServerConnector,
+    "lakehouse":  LakehouseRawConnector,   # Fabric Lakehouse (API/REST_API zdroje)
     # "postgresql": PostgreSqlConnector,   ← přidat až bude potřeba
     # "oracle":     OracleConnector,
     # "mysql":      MySqlConnector,

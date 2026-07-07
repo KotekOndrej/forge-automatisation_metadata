@@ -20,6 +20,7 @@ def load_source_definition(source_id: int = None, source_name: str = None) -> di
             sd.source_definitions_id,
             sd.source_name,
             sd.short_name,
+            sd.format_type,
             st.source_type_id,
             st.source_type_name,
             sd.key_vault_url,
@@ -42,6 +43,29 @@ def load_source_definition(source_id: int = None, source_name: str = None) -> di
         return dict(zip(columns, row))
     finally:
         conn.close()
+
+
+def is_lakehouse(source_def: dict) -> bool:
+    """
+    True pro zdroje, které se NEintrospektují z on-prem DB, ale z Fabric Lakehouse
+    (data landují až ingestem – typicky API/REST_API). Řídí se `format_type`:
+    cokoli jiného než 'SQL'/NULL je Lakehouse režim (REST_API, do budoucna další).
+    """
+    fmt = (source_def.get("format_type") or "SQL").upper()
+    return fmt != "SQL"
+
+
+def resolve_target_schema(source_def: dict, database: str, schema: str) -> str:
+    """
+    Cílové schéma v LH_Raw – kam ingest lodí a odkud čte dbt source.
+
+    - SQL zdroj: konvence {short_name}_{db}_{schema} (lowercase).
+    - Lakehouse/API zdroj: přímo `schema` (= lakehouse_schema po resolvnutí v main.py);
+      data žijí v LH_Raw.<lakehouse_schema>, konvence {short}_{db}_{schema} se nepoužívá.
+    """
+    if is_lakehouse(source_def):
+        return schema.lower()
+    return f"{source_def['short_name']}_{database}_{schema}".lower()
 
 
 def load_type_mappings(source_type_id: int) -> dict:
@@ -83,6 +107,17 @@ def get_credentials(source_def: dict) -> dict:
             f"(očekává se {{server, port, auth_type}})."
         )
     conn = json.loads(source_def["connection_json"])
+
+    # API/Lakehouse zdroje: connection_json drží {sql_endpoint, lakehouse_database,
+    # lakehouse_schema, endpoints}. Připojení jde přes AAD token (LakehouseRawConnector),
+    # žádné KV/heslo, žádný server/port. Vrátíme parsovaný connection_json beze změny.
+    if is_lakehouse(source_def):
+        if not conn.get("sql_endpoint") or not conn.get("lakehouse_database"):
+            raise ValueError(
+                f"API zdroj '{source_def['source_name']}' musí mít v connection_json "
+                f"vyplněné 'sql_endpoint' a 'lakehouse_database'."
+            )
+        return conn
 
     # Bezpečnostní pojistka – heslo nikdy nesmí být v plain textu v DB
     if "password" in conn or "pwd" in conn:

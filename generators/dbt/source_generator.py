@@ -2,6 +2,7 @@ import yaml
 from pathlib import Path
 
 from generators.base import BaseDbtGenerator
+from fabric.source_definition import resolve_target_schema
 
 
 class DbtSourceGenerator(BaseDbtGenerator):
@@ -55,7 +56,7 @@ class DbtSourceGenerator(BaseDbtGenerator):
         source_short  = self.source_def["short_name"].lower()
         db            = self.database_name.lower()
         schema        = self.schema_name.lower()
-        target_schema = f"{source_short}_{db}_{schema}"
+        target_schema = resolve_target_schema(self.source_def, self.database_name, self.schema_name)
         source_name   = f"lh_raw_{target_schema}"
 
         output_dir = Path(self.output_path) / "models" / "staging_bronze" / source_short / db / schema
