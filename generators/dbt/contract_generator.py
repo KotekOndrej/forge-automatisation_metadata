@@ -1,7 +1,7 @@
 from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
 
-from generators.base import BaseDbtGenerator
+from generators.base import BaseDbtGenerator, effective_is_primary_key
 from utils.naming import bronze_model_name, staging_bronze_dir
 
 TEMPLATES_DIR = Path(__file__).parent.parent.parent / "templates"
@@ -61,10 +61,16 @@ class DbtContractGenerator(BaseDbtGenerator):
                 effective_name = col["custom_column_name"] or col["default_column_name"]
                 effective_type = col["custom_data_type"]   or col["default_data_type"]
 
+                is_pk = effective_is_primary_key(col.get("custom_is_primary_key"),
+                                                 col.get("default_is_primary_key"))
+
                 constraints = []
-                if col.get("is_nullable") == 0:
+                # PK implikuje NOT NULL – custom PK na view sloupci má typicky
+                # is_nullable=1 (INFORMATION_SCHEMA u views), ale MERGE unique_key
+                # NULLy nesmí mít. Pro server PK behavior-neutrální (už je NOT NULL).
+                if col.get("is_nullable") == 0 or is_pk:
                     constraints.append("not_null")
-                if col.get("is_primary_key") == 1:
+                if is_pk:
                     constraints.append("primary_key")
 
                 columns.append({

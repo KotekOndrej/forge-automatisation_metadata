@@ -8,6 +8,8 @@ from config.shared import (
     KEY_VAULT_URL,
     AZURE_TENANT_ID,
     DBT_TARGETS,
+    INCREMENTAL_COLUMN_CANDIDATES,
+    WRITE_MODES,
 )
 
 # LOCAL_REPO_PATHS se načítá lazy (až když je reálně potřeba dbt target),

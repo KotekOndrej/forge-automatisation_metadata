@@ -37,3 +37,17 @@ DBT_TARGETS = {
     #     "base_branch": "main",
     # },
 }
+
+# ──────────────────────────────────────────────────────────────
+# Autodetekce inkrementálního watermark sloupce.
+# Uspořádaný seznam kandidátů (lowercase) – první nalezený ve
+# zdrojovém objektu vyhrává a propíše se do ObjectDefinitions.increment_col.
+# ──────────────────────────────────────────────────────────────
+INCREMENTAL_COLUMN_CANDIDATES = ["valid_from"]
+
+# ──────────────────────────────────────────────────────────────
+# Povolené hodnoty ObjectDefinitions.write_mode.
+# Konzumuje: ingest pipeline (DP_ingest_dwh) + strict template lookup
+# dbt_model_{source_id}_{write_mode}.sql.j2 + interaktivní enrich prompt.
+# ──────────────────────────────────────────────────────────────
+WRITE_MODES = ["full", "increment", "increment_scd2"]

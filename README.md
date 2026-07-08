@@ -1,58 +1,54 @@
-# Framework – On-Prem DB Introspection & dbt Generator
+# Framework – On-Prem DB Introspection & dbt Generator (`forge`)
 
-Python nástroj pro automatickou introspekci on-premise databází, ukládání metadat do MS Fabric SQL Database a generování dbt modelů.
+Python nástroj pro automatickou introspekci on-premise databází, ukládání metadat do MS Fabric SQL Database a generování dbt modelů. Na PBITS se používá přes globální příkaz **`forge`**.
 
----
+**Jak číst tenhle dokument:**
 
-## Architektura
+- **Používáš forge** (introspekce, doplnění metadat, generování dbt) → kapitoly [Instalace a setup](#instalace-a-setup) a [Použití](#použití).
+- **Spravuješ metadata registr nebo buckety** → [Datový model](#datový-model-fabric-sql-db) a [Buckety – workflow](#buckety--workflow).
+- **Rozšiřuješ framework** (nový zdroj, šablona, generátor) → [Šablony](#šablony-templates) a [Rozšíření frameworku](#rozšíření-frameworku).
 
-```
-framework/
-├── main.py                        # CLI, orchestrace, výběr generátorů
-├── auth.py                        # Sdílená Azure AD autentizace (AzureCliCredential + browser fallback)
-├── requirements.txt
-│
-├── bin/
-│   └── forge.cmd                  # Globální launcher pro centrální instalaci
-│
-├── scripts/                       # install / update / init-user / add-to-path (forge)
-│
-├── config/                        # Konfigurace
-│   ├── shared.py                  # Sdílené identifikátory (committed)
-│   ├── local.py.example           # Šablona per-developer configu (committed)
-│   └── local.py                   # Per-developer hodnoty (gitignored)
-│
-├── vault/
-│   └── client.py                  # Key Vault klient (singleton, sdílí credential s auth.py)
-│
-├── fabric/
-│   ├── connection.py              # Připojení k Fabric SQL DB
-│   ├── source_definition.py       # Načtení SourceDefinition + credentials z KV
-│   └── active_objects.py          # Helper pro --all-active (čte def.ObjectDefinitions)
-│
-├── connectors/
-│   ├── base.py                    # Abstraktní BaseConnector
-│   └── sqlserver.py               # SQL Server implementace
-│
-├── generators/
-│   ├── base.py
-│   ├── metadata/                  # ObjectGenerator, ColumnGenerator
-│   ├── dbt/                       # Contract, Model, Source, Project, BronzeSelectors generátory
-│   └── bucket/                    # BucketMappingGenerator (load.BucketMapping pro S2R ingest)
-│
-├── templates/                     # Jinja2 šablony pro dbt
-│
-├── git/
-│   └── devops_client.py           # Git pull/commit/push proti Azure DevOps
-│
-└── utils/
-    ├── naming.py                  # Bronze naming konvence (model, target schema, cesty)
-    └── type_formatter.py
-```
+## Obsah
+
+1. [Jak to funguje](#jak-to-funguje)
+2. [Instalace a setup](#instalace-a-setup) — centrální `forge` na PBITS, dev clone, konfigurace
+3. [Použití](#použití) — základní běhy, enrich, `--all-active`, Git workflow, CLI reference
+4. [Datový model](#datový-model-fabric-sql-db) — tabulky `def.*` / `load.*`, kdo je plní a kdo čte
+5. [Buckety – workflow](#buckety--workflow) — založení, matching, selectors, konzolové scénáře
+6. [Šablony](#šablony-templates) — jak fungují Jinja2 šablony dbt modelů
+7. [Rozšíření frameworku](#rozšíření-frameworku) — nový zdroj, target, konektor, generátor + na co si dát pozor
 
 ---
 
-## Centrální instalace na PBITS (`forge`)
+## Jak to funguje
+
+```
+┌──────────────┐  1) forge metadata     ┌─────────────────────┐  3) forge dbt_*       ┌───────────────────┐
+│  on-prem DB  │ ─────────────────────▶ │  Fabric SQL DB      │ ────────────────────▶ │  fabric-dbt-bronze│
+│  (DWH, K2…)  │     introspekce        │  def.* registr      │     generování        │  (contracty,      │
+└──────────────┘                        │                     │     + PR do main      │   modely, …)      │
+                                        │  2) enrich – ruční  │                       └───────────────────┘
+                                        │     doplnění PK /   │                                 │
+                                        │     increment       │                                 │
+                                        └─────────┬───────────┘                                 │
+                                                  │ čtou: load.f_*_plan,                        │
+                                                  │ GetBucketsAndSourceSystems                  ▼
+                                                  ▼                                    dbt run (notebooky)
+                                        Fabric pipeline DP_orchestration ──▶ ingest → LH_Raw → DBT_BRONZE → CORE → MARTS
+```
+
+1. **`forge --generators metadata`** introspektuje zdrojovou DB a UPSERTne metadata objektů a sloupců do registru (`def.ObjectDefinitions`, `def.ColumnDefinitions`). Autodetekuje inkrementální watermark (`valid_from`) a primární klíče.
+2. **Enrich** (třetí krok metadata řetězce) doplní to, co introspekce nezjistí — PK u views, watermark, `write_mode`. Interaktivně, nebo reportem s hotovými UPDATE snippety.
+3. **dbt generátory** z registru vygenerují contracty, modely, sources a selectors do bronze repa (lokálně, volitelně s `--git` push + PR).
+4. **Fabric pipeline** (`DP_orchestration` → `DP_ingest_*`) čte z registru plán loadů (write_mode, increment_col, BucketMapping) přes `load.f_*_plan` funkce, naloaduje data do `LH_Raw` a spustí dbt notebooky (bronze → core → marts).
+
+Framework tedy **žádná data nepřesouvá** — vyrábí metadata a dbt artefakty; samotný load a transformace běží ve Fabricu.
+
+---
+
+## Instalace a setup
+
+### Centrální instalace na PBITS (`forge`)
 
 Doporučený způsob pro sdílenou stanici **PBITS**: jedna instalace na `D:\Programs\fabric_framework`,
 ze které tool spouští **každý uživatel** přes globální příkaz `forge`. Žádné klonování per-vývojář,
@@ -74,7 +70,7 @@ Per-user stav je **mimo** install adresář (přežije update): `%USERPROFILE%\.
 (osobní cesty k dbt checkoutům) + `%USERPROFILE%\.azure` (`az login` cache).
 Umístění `.forge` adresáře jde přebít env proměnnou `FORGE_CONFIG_DIR`.
 
-### Bootstrap (jednou na stanici)
+#### Bootstrap (jednou na stanici)
 
 ```powershell
 # 1) Klon + závislosti – bez admina (kdokoli s právem zápisu na D:)
@@ -95,7 +91,7 @@ D:\Programs\fabric_framework\scripts\add-to-path.ps1
 > `git config --global --add safe.directory D:/Programs/fabric_framework`.
 > `forge update` potřebuje funkční git credentials k `framework` originu (Git Credential Manager / PAT).
 
-### Per-user setup (každý uživatel jednou)
+#### Per-user setup (každý uživatel jednou)
 
 ```powershell
 forge init      # vytvoří %USERPROFILE%\.forge\local.py
@@ -106,7 +102,7 @@ az login        # ~90 dní; žádný admin
 > Metadata-only běhy (`--generators metadata`) `forge init` ani `local.py` **nepotřebují** –
 > config se načítá lazy, je potřeba až pro dbt generátory.
 
-### Běžné použití
+#### Běžné použití a update
 
 ```powershell
 forge --source-id 3 --database L01_Stage --schema sap --objects Material --generators all
@@ -124,66 +120,112 @@ forge update          # stáhne nejnovější verzi + doinstaluje závislosti (b
 > forge update          # od teď táhne origin/main
 > ```
 
----
+### Setup pro vývoj frameworku (dev clone)
 
-## Setup pro nového vývojáře (dev clone, lokální vývoj)
+Pro práci na samotném frameworku (ne pro běžné používání – to řeší `forge` výše).
+V dev clonu se spouští `python main.py` — **argumenty jsou identické s `forge`**,
+příklady v tomhle dokumentu fungují 1:1.
 
-Pro práci na samotném frameworku (ne pro běžné používání – to řeší `forge` výše):
+1. **Instalace**
+   ```powershell
+   pip install -r requirements.txt
+   ```
+   Závislosti:
+   - Python 3.10+
+   - ODBC Driver 18 for SQL Server
+   - `git` nainstalovaný a dostupný v PATH
+   - Azure CLI (`az`)
+   - Přístup do Key Vaultu `prd-fabric-kfqj-kv-1` (role *Key Vault Secrets User* nebo vyšší) — bez něj framework nepřečte credentials zdrojových DB
 
-### 1. Instalace
-```bash
-pip install -r requirements.txt
-```
+2. **Lokální konfigurace**
+   ```powershell
+   Copy-Item config\local.py.example config\local.py
+   ```
+   V `config/local.py` uprav `LOCAL_REPO_PATHS` na své lokální cesty.
 
-Závislosti:
-- Python 3.10+
-- ODBC Driver 18 for SQL Server
-- `git` nainstalovaný a dostupný v PATH
-- Azure CLI (`az`)
-- Přístup do Key Vaultu `prd-fabric-kfqj-kv-1` (role *Key Vault Secrets User* nebo vyšší) — bez něj framework nepřečte credentials zdrojových DB
+3. **Azure přihlášení**
+   ```powershell
+   az login
+   ```
+   Cache drží ~90 dní. Framework si tahá AAD tokeny přes `AzureCliCredential` automaticky.
 
-### 2. Lokální konfigurace
-```bash
-cp config/local.py.example config/local.py
-```
-V `config/local.py` uprav `LOCAL_REPO_PATHS` na své lokální cesty.
-
-### 3. Azure přihlášení
-```bash
-az login
-```
-Cache drží ~90 dní. Framework si tahá AAD tokeny přes `AzureCliCredential` automaticky.
-
----
-
-## Konfigurace – kam co patří
+### Konfigurace – kam co patří
 
 | Hodnota | Kam | Důvod |
 |---------|-----|-------|
 | Hesla, UN do on-prem DB | **Key Vault** (`prd-fabric-kfqj-kv-1`) | Skutečná tajemství |
 | Fabric SQL endpoint, KV URL, DevOps repo URL | `config/shared.py` (committed) | Veřejné identifikátory, sdílené v týmu |
-| `LOCAL_REPO_PATHS` (per-target lokální cesty) | `config/local.py` (gitignored) | Liší se developer od developera |
+| `LOCAL_REPO_PATHS` (per-target lokální cesty) | `config/local.py` / `%USERPROFILE%\.forge\local.py` (gitignored) | Liší se developer od developera |
+| `WRITE_MODES`, `INCREMENTAL_COLUMN_CANDIDATES` | `config/shared.py` (committed) | Povolené write_mode hodnoty + kandidáti autodetekce watermarku |
 | Server/port/auth_type on-prem DB | `def.SourceDefinitions.connection_json` ve Fabric | Non-secret metadata zdroje |
 | KV secret names pro každý zdroj | `def.SourceDefinitions.key_vault_secrets_json` | Mapping `{field: secret_name}` |
 
 ---
 
-## Spuštění
+## Použití
 
-### Default – bez Git operací (lokální zápis)
-```bash
-# Metadata (jen introspekce do Fabric SQL DB)
-python main.py --source-id 3 --database L01_Stage --schema sap --objects Material,Customer
+### Základní běhy (bez Git operací, lokální zápis)
+
+```powershell
+# Metadata (introspekce do Fabric SQL DB + enrich report/prompt)
+forge --source-id 3 --database L01_Stage --schema sap --objects Material,Customer
 
 # dbt generátory – cílí lokální repo, BEZ pull/push.
 # Cílový target (bronze/silver/...) si určí každý generátor sám.
-python main.py --source-id 3 --database L01_Stage --schema sap \
-    --objects Material --generators dbt_contract
+forge --source-id 3 --database L01_Stage --schema sap --objects Material --generators dbt_contract
 
-# Vše (metadata + dbt) lokálně
-python main.py --source-id 3 --database L01_Stage --schema sap \
-    --objects Material --generators all
+# Vše (metadata + bucket mapping + dbt + selectors) lokálně
+forge --source-id 3 --database L01_Stage --schema sap --objects Material --generators all
 ```
+
+### Doplnění metadat, která introspekce nezjistí (enrich)
+
+Objekty, u kterých introspekce nenajde PK ani watermark (typicky **views** —
+INFORMATION_SCHEMA u nich nemá PK constrainty), by bez doplnění skončily jako
+full load + `materialized='table'`. Doplněná metadata odemknou inkrementální
+ingest (`write_mode`/`increment_col` čte Fabric pipeline) i incremental+merge
+dbt model (`unique_key` z efektivního PK).
+
+Doplňování řeší `MetadataEnrichGenerator` — běží automaticky jako třetí krok
+`metadata` / `all` řetězce, nebo samostatně přes `--generators enrich`:
+
+```powershell
+# Interaktivní doplnění (default v terminálu) – vypíše sloupce objektu, zeptá se
+# na PK, increment sloupec a write_mode, a zapíše odpovědi do registru:
+forge --source-id 3 --database L01_Stage --schema sap --objects customer_v --generators enrich
+
+# Hromadný sweep všeho nedoplněného v celém zdroji:
+forge --source-id 3 --all-active --generators enrich
+
+# Jen report s hotovými UPDATE snippety (žádné otázky):
+forge --source-id 3 --all-active --generators enrich --no-interactive
+```
+
+**Chování promptu:**
+
+- `Enter` = beze změny — otázku i celý objekt lze přeskočit; objekt pak zůstane
+  ve stávajícím stavu (`full` / table) a příští report ho znovu nahlásí.
+- `-` = explicitně žádný PK / zrušit increment.
+- Bez TTY (pipe, plánovaný task) se automaticky použije report režim — běh se
+  nikdy nezasekne na čekání na vstup.
+
+**Co se kam zapíše:** vybrané PK sloupce → `ColumnDefinitions.custom_is_primary_key`
+(přežívá metadata re-runy), increment sloupec → `ObjectDefinitions.increment_col`,
+write_mode → `ObjectDefinitions.write_mode`. Detaily ownership viz
+[`def.ColumnDefinitions`](#defcolumndefinitions).
+
+Po doplnění regeneruj dbt artefakty (`--generators dbt_contract,dbt_model`).
+
+> **Poznámky:**
+> - Efektivní PK dostane v contractu i implikované `not_null` — pokud view v PK
+>   sloupci reálně generuje NULLy, spadne to až při dbt buildu (záměr: merge
+>   `unique_key` NULLy mít nesmí).
+> - Increment **bez PK** je povolený (ingest umí delta load i bez něj), ale dbt
+>   model se downgraduje na full/table, dokud PK nedoplníš.
+> - `write_mode='increment_scd2'` má ingest už podchycený (viz
+>   [Jak registr čte Fabric ingest](#jak-registr-čte-fabric-ingest-mimo-framework));
+>   na dbt straně zatím chybí šablona `dbt_model_3_increment_scd2.sql.j2` — první
+>   objekt s tímto modem skončí jasnou chybou strict lookupu, dokud šablona nevznikne.
 
 ### Regenerace všeho aktivního ze zdroje (`--all-active`)
 
@@ -209,47 +251,48 @@ Zdroj je **vždy povinný** — `--all-active` nikdy nesvede „všechny zdroje"
 - Metadata generátory (`ObjectGenerator`/`ColumnGenerator`) se **automaticky
   přeskakují** s warningem — `--all-active` je regenerace dbt artefaktů, ne
   refresh metadat. Pro on-prem introspekci použij `--objects`.
+  `MetadataEnrichGenerator` se ale **nepřeskakuje** (čte/píše jen registr) —
+  `--all-active --generators enrich` funguje jako hromadný sweep všech objektů
+  s chybějícím PK / increment pravidlem.
 - Při prázdném výsledku (žádné aktivní objekty ve scope) skončí s exit 0
   a hláškou — žádné selhání.
 
 **Příklady:**
 
-```bash
+```powershell
 # Regeneruj všechny modely + contracty pro celý zdroj 3
-python main.py --source-id 3 --all-active --generators dbt_model,dbt_contract
+forge --source-id 3 --all-active --generators dbt_model,dbt_contract
 
 # Regeneruj všechno (dbt + bucket_mapping) pro DW_STARS / dbo
-python main.py --source-id 3 --database DW_STARS --schema dbo --all-active --generators all
+forge --source-id 3 --database DW_STARS --schema dbo --all-active --generators all
 
 # Regeneruj jen sources.yml napříč všemi schematy v DW_STARS
-python main.py --source-id 3 --database DW_STARS --all-active --generators dbt_source
+forge --source-id 3 --database DW_STARS --all-active --generators dbt_source
 ```
 
 Při více než jedné `(db, schema)` skupině konsolidace v reportu zobrazí počet
 úspěšných běhů per třída napříč skupinami.
 
 ### Opt-in Git workflow (pull → feature branch → commit → push → PR URL)
+
 Framework **nepushuje přímo do `main`**. Vytvoří feature branch, pushne ji a vypíše URL
 pro vytvoření Pull Requestu proti base branch (typicky `main`).
 
-```bash
+```powershell
 # --git bez hodnoty = pushne všechny targety, které generátory potřebují
-python main.py --source-id 3 --database L01_Stage --schema sap \
-    --objects Material --generators all --git
+forge --source-id 3 --database L01_Stage --schema sap --objects Material --generators all --git
 
 # --git bronze = pushne jen bronze (i kdyby běžel silver generátor, ten by se přeskočil)
-python main.py --source-id 3 --database L01_Stage --schema sap \
-    --objects Material --generators all --git bronze
+forge --source-id 3 --database L01_Stage --schema sap --objects Material --generators all --git bronze
 
 # Více targetů najednou
-python main.py ... --generators all --git bronze,silver
+forge ... --generators all --git bronze,silver
 
 # Vlastní jméno branch
-python main.py ... --generators all --git --branch feature/dwh-customer
+forge ... --generators all --git --branch feature/dwh-customer
 
 # Vlastní commit zpráva
-python main.py ... --generators dbt_contract --git \
-    --commit-message "feat: contract pro Material"
+forge ... --generators dbt_contract --git --commit-message "feat: contract pro Material"
 ```
 
 Po pushi se vypíše URL:
@@ -262,7 +305,8 @@ Po pushi se vypíše URL:
 generátorů. `--git silver` při `--generators dbt_contract` (cílí jen bronze) skončí
 chybou — nemá smysl pullovat/pushovat repo, do kterého nikdo nezapisuje.
 
-### Targety – přiřazené přímo ke generátoru
+#### Targety – přiřazené přímo ke generátoru
+
 Každý dbt generátor má fixní target přes class atribut `target`:
 
 | Generátor | `target` |
@@ -274,13 +318,14 @@ Každý dbt generátor má fixní target přes class atribut `target`:
 | `DbtBronzeSelectorsGenerator` | `bronze` |
 | `DbtSilverModelGenerator` *(v budoucnu)* | `silver` |
 
-`BucketMappingGenerator` zapisuje do `load.BucketMapping` ve Fabric SQL DB,
-nemá `target` a `--git` se ho netýká.
+`BucketMappingGenerator` a `MetadataEnrichGenerator` zapisují do Fabric SQL DB,
+nemají `target` a `--git` se jich netýká.
 
 Framework si automaticky podle vybraných generátorů vytáhne potřebné targety
 a vyrobí pull/push per unique target. Žádný `--target` CLI flag.
 
 ### CLI flagy
+
 | Flag | Povinný | Co dělá |
 |------|---------|---------|
 | `--source-id` / `--source-name` | Ano (alespoň jeden) | Identifikace zdroje v `def.SourceDefinitions` |
@@ -289,14 +334,17 @@ a vyrobí pull/push per unique target. Žádný `--target` CLI flag.
 | `--schema` | Ne (default `dbo`) | S `--all-active` volitelný a slouží jako wildcard, jinak default `dbo`. |
 | `--all-active` | Ne | Místo `--objects` vezmi všechny aktivní objekty (`active_flag=1`) z `def.ObjectDefinitions` v scope. Nelze kombinovat s `--objects` ani `--git`. Metadata generátory se přeskočí. |
 | `--generators` | Ne (default `metadata`) | Které generátory spustit. Target určuje sám generátor. |
+| `--no-interactive` | Ne | Enrich generátor se neptá — jen vypíše report s UPDATE snippety. Bez TTY (pipe, plánovaný task) platí automaticky. |
 | `--git [target,...]` | Ne (default vypnuto) | Aktivuje pull + push. Bez hodnoty = všechny targety generátorů. S hodnotou = jen vybrané. Bez flagu = jen lokální zápis. |
 | `--branch` | Ne | Vlastní jméno feature branch (jinak auto-gen `dbt-gen/{source}/{db}/{schema}/{date}`) |
 | `--commit-message` | Ne | Vlastní zpráva pro Git commit |
 
 ### Dostupné generátory
+
 | Hodnota `--generators` | Co spustí |
 |---|---|
-| `metadata` (default) | ObjectGenerator + ColumnGenerator |
+| `metadata` (default) | ObjectGenerator + ColumnGenerator + MetadataEnrichGenerator |
+| `enrich` | MetadataEnrichGenerator (doplnění PK / increment / write_mode — prompt, s `--no-interactive` report) |
 | `dbt_contract` | DbtContractGenerator |
 | `dbt_model` | DbtModelGenerator |
 | `dbt_source` | DbtSourceGenerator |
@@ -309,7 +357,21 @@ a vyrobí pull/push per unique target. Žádný `--target` CLI flag.
 
 ## Datový model (Fabric SQL DB, `def.*` schéma)
 
+Registr je **jediný zdroj pravdy** pro generátory i pro Fabric ingest. Přehled tabulek:
+
+| Tabulka | K čemu | Kdo zapisuje | Kdo čte |
+|---|---|---|---|
+| `def.SourceDefinitions` | registr zdrojových systémů | ručně | forge, ingest |
+| `def.ObjectDefinitions` | objekty (tabulky/views), write_mode, increment_col | forge + ručně/enrich | forge, ingest |
+| `def.ColumnDefinitions` | sloupce, typy, PK | forge + ručně/enrich | forge, ingest |
+| `def.IncrementDefinitions` | lookup inkrementálních pravidel (okno, typ watermarku) | ručně | ingest |
+| `def.DataTypeMapping` | mapování typů per SourceType | ručně | forge |
+| `def.ObjectType` | lookup typů objektů pro BucketMapping | ručně | forge |
+| `def.BucketInfo` | registr bucketů (jednotka exekuce) | ručně | forge, ingest |
+| `load.BucketMapping` | mapping objekt ↔ bucket (M:N) | forge | ingest, forge (selectors) |
+
 ### `def.SourceDefinitions`
+
 Registr zdrojových systémů.
 
 | Sloupec | Co obsahuje |
@@ -321,7 +383,14 @@ Registr zdrojových systémů.
 Pro `auth_type='windows'` (Trusted Connection) se `key_vault_secrets_json` nevyplňuje.
 
 ### `def.ObjectDefinitions`
+
 Metadata objektů – tabulky/views, write_mode, increment_col.
+
+| Sloupec | Kdo plní | Popis |
+|---|---|---|
+| `write_mode` | skript + uživatel/enrich | Pokyn pro ingest pipeline. Povolené hodnoty = `config.shared.WRITE_MODES` (`full` / `increment` / `increment_scd2`). ObjectGenerator zakládá `full`; ColumnGenerator povyšuje **jen** `full` → `increment` při autodetekci watermarku — ručně nastavená hodnota (vč. `increment_scd2`) se nikdy nepřepíše ani nedowngraduje. |
+| `increment_col` | skript + uživatel/enrich | Watermark sloupec pro delta load (effective name). Autodetekce (`config.shared.INCREMENTAL_COLUMN_CANDIDATES`, dnes `valid_from`; první nalezený kandidát vyhrává) plní **jen NULL** — ruční/enrich hodnota má přednost. Re-detekci vynutíš: `UPDATE ... SET increment_col = NULL` + metadata re-run. Konflikt (autodetekce našla jiný sloupec, než je uložený) se jen reportuje. Ingest má vlastní fallback: `NULL` + `write_mode='increment'` → použije `valid_from`. |
+| `increment_definitions_id` | uživatel | FK na `def.IncrementDefinitions` — inkrementální okno pro ingest. Framework generátory ho neplní (ruční správa). |
 
 #### Ruční přejmenování targetu (rename workflow)
 
@@ -330,22 +399,20 @@ kdy se bronze target má jmenovat jinak než zdroj. Příklad: source view
 `sales_order_fabric_migration_v` chceš mít v bronze jako `sales_order_v`.
 
 Po ručním přejmenování v def **dál pracuješ s původním source name**:
-```bash
+
+```powershell
 # Refresh metadat – uvádíš source name (= def.source_table_name)
-python main.py --source-id 3 --database L01_Stage --schema sap \
-    --objects sales_order_fabric_migration_v --generators metadata
+forge --source-id 3 --database L01_Stage --schema sap --objects sales_order_fabric_migration_v --generators metadata
 
 # Regenerace dbt – stejné source name
-python main.py --source-id 3 --database L01_Stage --schema sap \
-    --objects sales_order_fabric_migration_v \
-    --generators dbt_model,dbt_contract,dbt_source
+forge --source-id 3 --database L01_Stage --schema sap --objects sales_order_fabric_migration_v --generators dbt_model,dbt_contract,dbt_source
 
 # Nebo přes --all-active (čte source_table_name z def automaticky)
-python main.py --source-id 3 --all-active --generators dbt_model,dbt_contract
+forge --source-id 3 --all-active --generators dbt_model,dbt_contract
 ```
 
 ObjectGenerator matchuje existující řádek po `source_table_name`
-(case-insensitive), `target_table_name` v UPDATE větvi netýká — přejmenování
+(case-insensitive), `target_table_name` se v UPDATE větvi netýká — přejmenování
 přežije re-introspekce.
 
 Kam se `target_table_name` po přejmenování propíše:
@@ -386,7 +453,11 @@ objekt gracefully přeskočí (nemají v def na čem stavět — `_load_metadata
 nenajde řádek).
 
 ### `def.ColumnDefinitions`
-Metadata sloupců.
+
+Metadata sloupců. Platí **ownership pattern**: `default_*` sloupce skript při
+každém metadata runu přepisuje podle zdroje (server-truth), `custom_*` sloupce
+vlastní uživatel/enrich a skript se jich **nikdy nedotkne** — ruční hodnoty
+přežívají re-runy. Generátory konzumují `COALESCE(custom_*, default_*)`.
 
 | Sloupec | Kdo plní | Popis |
 |---|---|---|
@@ -395,14 +466,38 @@ Metadata sloupců.
 | `default_data_type` | skript | datový typ po aplikaci mapování |
 | `custom_column_name` | uživatel | přejmenování sloupce v cíli |
 | `custom_data_type` | uživatel | přepsání datového typu v cíli |
-| `is_primary_key` | skript | server-truth z INFORMATION_SCHEMA.KEY_COLUMN_USAGE. Refresh při každém metadata runu — změna PK ve zdroji propadne do contractu (named constraint `pk_{model_name}`) i do `unique_key` v incremental dbt modelu. |
+| `default_is_primary_key` | skript | server-truth z INFORMATION_SCHEMA.KEY_COLUMN_USAGE. Refresh při každém metadata runu — změna PK ve zdroji propadne do contractu (named constraint `pk_{model_name}`) i do `unique_key` v incremental dbt modelu. U views vždy 0 (INFORMATION_SCHEMA PK constrainty nemá). |
+| `custom_is_primary_key` | uživatel/enrich | Override server PK: `NULL` = zdědit default, `1` = přidat PK (typicky views), `0` = explicitně odebrat server PK. **Přežívá metadata re-runy.** Efektivní PK = `COALESCE(custom_is_primary_key, default_is_primary_key)` — používají contract i model generátor. Vyplňuje se přes [enrich](#doplnění-metadat-která-introspekce-nezjistí-enrich) nebo ručně UPDATE. |
 | `is_active` | uživatel | zda se sloupec použije |
 | `is_deleted` | skript | sloupec zmizel ze zdrojové DB |
 
+> Historická poznámka: sloupec `is_primary_key` byl přejmenován na
+> `default_is_primary_key` (jednorázové DDL, v DB_Config už aplikované):
+> ```sql
+> EXEC sp_rename 'def.ColumnDefinitions.is_primary_key', 'default_is_primary_key', 'COLUMN';
+> ALTER TABLE [def].[ColumnDefinitions] ADD [custom_is_primary_key] BIT NULL;
+> ```
+
+### `def.IncrementDefinitions`
+
+Lookup inkrementálních pravidel pro **ingest** — jak hluboko za watermark se má
+při delta loadu sahat. Odkazuje se z `ObjectDefinitions.increment_definitions_id`.
+Plní se ručně; framework generátory ji zatím nespravují (enrich plní jen
+`write_mode` / `increment_col` / `custom_is_primary_key`).
+
+| Sloupec | Popis |
+|---|---|
+| `increment_definitions_id` | PK |
+| `description` | popis pravidla (`seven days history`, `sixty days history`, `zero days history`) |
+| `incremental_interval_in_days` | okno delta loadu ve dnech; ingest plan funkce používají `COALESCE(..., 0)` (DWH/K2) resp. `COALESCE(..., 7)` (S4), když objekt FK nemá |
+| `increment_column_type` | typ watermark sloupce (např. `int`), řídí formát `<last_modified>` hodnoty v ingest filtru |
+
 ### `def.DataTypeMapping`
+
 Mapování datových typů per SourceType.
 
 ### `def.ObjectType`
+
 Lookup tabulka pro `object_type_id` v `load.BucketMapping`.
 Generátory ji čtou dynamicky (žádné hardcoded ID v kódu).
 
@@ -413,6 +508,7 @@ Generátory ji čtou dynamicky (žádné hardcoded ID v kódu).
 | `SCHEMATIC MODEL` | Power BI semantic model | Power BI workspace (quick win zatím nepoužívá) |
 
 ### `def.BucketInfo`
+
 Registr bucketů – jednotka exekuce S2R/R2B. Jeden bucket = jeden Fabric pipeline
 schedule = jedna sada objektů, která se v daném okamžiku načítá/transformuje.
 
@@ -432,10 +528,12 @@ Konvence: jeden bucket pokrývá víc layerů současně (raw + bronze + přípa
 Mapping na konkrétní objekty je v `load.BucketMapping`.
 
 ### `def.BucketDependency`, `def.BucketSchedule`
+
 Definovány, ale quick win je nepoužívá. Zůstanou pro budoucí orchestraci
 (Airflow / Fabric pipeline DAG).
 
 ### `load.BucketMapping`
+
 Mapping raw objektů na buckety (M:N) – **primárně pro S2R ingest pipeline**.
 Plně regenerovaný `BucketMappingGenerator`em pro objekty zpracované v aktuálním běhu.
 
@@ -461,6 +559,28 @@ silver/gold modely bez napojení na raw objekt).
 
 **Unique constraint:** `UQ_BucketMapping(bucket_id, object_id)` – jeden objekt
 může být v různých bucketech (M:N), ale v rámci jednoho bucketu jednou.
+
+### Jak registr čte Fabric ingest (mimo framework)
+
+Ingest pipeline (`DP_orchestration` → `DP_ingest_dwh` apod.) si plán loadů tahá
+z registru přes inline funkce **`load.f_DWH_plan` / `load.f_K2_plan` /
+`load.f_S4_plan`** (`@bucket_id`, `@log_pipeline_id`). Co z registru konzumují:
+
+- **Cast-list sloupců** z `ColumnDefinitions` — `COALESCE(custom_*, default_*)`
+  jména i typy, jen `is_active=1 AND is_deleted=0`, v `ordinal_position` pořadí.
+  Ruční přejmenování/přetypování sloupce se tedy propíše i do ingestu.
+- **`write_mode`** (jako `load_type`) + **`increment_col`** — s fallbackem
+  `valid_from`, když je `increment_col` NULL a mode `increment`.
+- **`incr_expr`** — hotová WHERE šablona per write_mode; `increment_scd2` je
+  u DWH/K2 plánu **už podchycený** (varianta filtru s `valid_to`).
+- **Inkrementální okno** z `def.IncrementDefinitions` (viz výše).
+- **Work queue**: `load.LogLoad` (`load_status='Waiting'`) — orchestrátor si
+  před ingestem přes `load.p_Create_LogLoad` zaplánuje objekty bucketu; plan
+  funkce vrací jen ty zaplánované.
+
+**PK sloupce ingest vůbec nepoužívá** — efektivní PK slouží čistě dbt straně
+(`unique_key` pro merge + contract constrainty). Změny PK metadat tedy ingest
+nerozbijí.
 
 ---
 
@@ -607,20 +727,17 @@ Pro každý bucket s aktivními raw řádky v BucketMappingu jeden entry v `sele
 | **Argparse otravuje u `dbt_selectors`** | `--source-id/--database/--schema/--objects` musíš zadat, ale generator je ignoruje (čte celou BucketMapping). Dej tam cokoliv. |
 | **Cross-cutting bucket bez raw (jen modely)** | Vlož řádek ručně s `object_type_id=MODEL` a `dbt_node_unique_id`. Quick win selektor je neuvidí, dorazí to s budoucím silver/gold generátorem. |
 
-### Pracovní recepty (bash)
+### Pracovní recepty
 
-```bash
+```powershell
 # Jen bucket mapping (po metadata generátoru)
-python main.py --source-id 3 --database L01_Stage --schema Horeca \
-    --objects Customer --generators bucket_mapping
+forge --source-id 3 --database L01_Stage --schema Horeca --objects Customer --generators bucket_mapping
 
 # Bucket mapping + selectors.yml lokálně (bez gitu)
-python main.py --source-id 3 --database L01_Stage --schema Horeca \
-    --objects Customer --generators bucket_mapping,dbt_selectors
+forge --source-id 3 --database L01_Stage --schema Horeca --objects Customer --generators bucket_mapping,dbt_selectors
 
 # Plný řetězec: metadata + dbt artefakty + bucket mapping + selectors.yml, push do bronze
-python main.py --source-id 3 --database L01_Stage --schema Horeca \
-    --objects Customer --generators all --git bronze
+forge --source-id 3 --database L01_Stage --schema Horeca --objects Customer --generators all --git bronze
 ```
 
 ---
@@ -637,7 +754,11 @@ Jinja2 šablony, ze kterých dbt generátory renderují výstupy.
 | `dbt_model_{source_id}_{write_mode}.sql.j2` | `DbtModelGenerator` | **Strict** podle `source_id` + `write_mode` |
 
 `source_id` = `source_definitions_id` z `def.SourceDefinitions` (to samé, co dáváš do `--source-id`).
-`write_mode` ∈ `full` / `increment` (uložené v `def.ObjectDefinitions.write_mode`, autodetekce z `valid_from`).
+`write_mode` ∈ `config.shared.WRITE_MODES` (`full` / `increment` / `increment_scd2`, uložené
+v `def.ObjectDefinitions.write_mode`; autodetekce watermarku z `INCREMENTAL_COLUMN_CANDIDATES`,
+ruční doplnění přes `enrich` generátor). Nový mode = jen nová šablona, generátor se nemění.
+Non-full mode vyžaduje efektivní PK — bez něj model generátor objekt downgraduje na `full`
+šablonu s warningem (MERGE bez `unique_key` nejde).
 
 Příklady: `dbt_model_3_full.sql.j2`, `dbt_model_3_increment.sql.j2`, `dbt_model_5_full.sql.j2` (Nielsen), `dbt_model_7_increment.sql.j2` (S4HANA).
 
@@ -660,8 +781,8 @@ Contract šablona (`dbt_contract.yml.j2`) tohle nepotřebuje – renderuje se kl
 |----------|-------|
 | `source_name` | `lh_raw_{target_schema}` (zdroj v dbt) |
 | `table_name` | `target_table_name` z metadata registru (standardně už lowercase, sedí na LH_Raw) |
-| `write_mode` | `full` / `increment` |
-| `unique_key` | List PK sloupců pro merge, např. `['id', 'version']` (jen u `increment`) |
+| `write_mode` | hodnota z `config.shared.WRITE_MODES` (`full` / `increment` / `increment_scd2`) |
+| `unique_key` | List efektivních PK sloupců pro merge, např. `['id', 'version']` (jen u non-full modů; bez efektivního PK se objekt downgraduje na `full`) |
 | `source_columns` | Hotový SELECT seznam s aliasy (custom > default) |
 | `obj` | Celý `obj_dict` z `def.ObjectDefinitions` – forward-compat pro `bucket_by`, `partition_by`, `cluster_by`, … |
 
@@ -689,7 +810,55 @@ Model šablony **musí** obsahovat řádek:
 
 ---
 
-## Registrace nového on-prem zdroje
+## Rozšíření frameworku
+
+### Struktura repa
+
+```
+framework/
+├── main.py                        # CLI, orchestrace, výběr generátorů
+├── auth.py                        # Sdílená Azure AD autentizace (AzureCliCredential + browser fallback)
+├── requirements.txt
+│
+├── bin/
+│   └── forge.cmd                  # Globální launcher pro centrální instalaci
+│
+├── scripts/                       # install / update / init-user / add-to-path (forge)
+│
+├── config/                        # Konfigurace
+│   ├── shared.py                  # Sdílené identifikátory + WRITE_MODES, INCREMENTAL_COLUMN_CANDIDATES (committed)
+│   ├── local.py.example           # Šablona per-developer configu (committed)
+│   └── local.py                   # Per-developer hodnoty (gitignored)
+│
+├── vault/
+│   └── client.py                  # Key Vault klient (singleton, sdílí credential s auth.py)
+│
+├── fabric/
+│   ├── connection.py              # Připojení k Fabric SQL DB
+│   ├── source_definition.py       # Načtení SourceDefinition + credentials z KV
+│   └── active_objects.py          # Helper pro --all-active (čte def.ObjectDefinitions)
+│
+├── connectors/
+│   ├── base.py                    # Abstraktní BaseConnector
+│   └── sqlserver.py               # SQL Server implementace
+│
+├── generators/
+│   ├── base.py                    # Lifecycle + sdílené čtení metadat + effective_is_primary_key
+│   ├── metadata/                  # ObjectGenerator, ColumnGenerator, MetadataEnrichGenerator
+│   ├── dbt/                       # Contract, Model, Source, Project, BronzeSelectors generátory
+│   └── bucket/                    # BucketMappingGenerator (load.BucketMapping pro S2R ingest)
+│
+├── templates/                     # Jinja2 šablony pro dbt
+│
+├── git/
+│   └── devops_client.py           # Git pull/commit/push proti Azure DevOps
+│
+└── utils/
+    ├── naming.py                  # Bronze naming konvence (model, target schema, cesty)
+    └── type_formatter.py
+```
+
+### Registrace nového on-prem zdroje
 
 1. **Přidej secrets do KV** (`prd-fabric-kfqj-kv-1`):
    - `{system}-db-user-name`
@@ -710,9 +879,32 @@ Model šablony **musí** obsahovat řádek:
 
 3. Spusť introspekci přes `--source-name NEWSYS` nebo `--source-id <new_id>`.
 
----
+### Příklady: přidání K2 a Oracle
 
-## Přidání nového dbt targetu (např. silver)
+**K2 (SQL Server engine)** — sdílí connector s ostatními SQL Server zdroji, takže jen:
+1. Řádek v `def.SourceDefinitions` se `source_type_id=1` + secrets v KV (viz *Registrace nového on-prem zdroje*).
+2. Šablony `templates/dbt_model_{source_id}_full.sql.j2` (+ `_increment.sql.j2`, pokud nějaký objekt má `write_mode=increment`) — typicky cp ze source 3 a uprav.
+3. `def.DataTypeMapping` pro `source_type_id=1` už existuje, reuse.
+
+**Oracle (hypotetický)** — jiný engine, potřebuje navíc connector:
+1. `connectors/oracle.py` (zděď `BaseConnector`) + registrace v `connectors/__init__.py` (viz *Přidání nového typu zdroje*).
+2. Nový řádek v `def.SourceTypes`, pak `def.SourceDefinitions` s novým `source_type_id`.
+3. **Vyplnit `def.DataTypeMapping` pro nový `source_type_id`** — Oracle má `VARCHAR2`, `NUMBER`, `DATE`, … bez mapování model spadne.
+4. Šablony stejně jako u K2.
+
+### Přidání nového typu zdroje (PostgreSQL apod.)
+
+1. Vytvoř `connectors/postgresql.py` – zděď `BaseConnector` a implementuj 3 metody.
+2. Registruj v `connectors/__init__.py`:
+   ```python
+   CONNECTOR_MAP = {
+       "sqlserver":  SqlServerConnector,
+       "postgresql": PostgreSqlConnector,   # ← přidej
+   }
+   ```
+3. Přidej mapování do `def.DataTypeMapping` pro nový `source_type_id`.
+
+### Přidání nového dbt targetu (např. silver)
 
 1. V `config/shared.py` přidej do `DBT_TARGETS`:
    ```python
@@ -733,34 +925,11 @@ Model šablony **musí** obsahovat řádek:
    ```
 4. Registruj ho v `main.py` (`AVAILABLE_GENERATORS` + `GENERATOR_MAP`).
 
----
+### Přidání nového generátoru
 
-## Přidání nového typu zdroje (PostgreSQL apod.)
-
-1. Vytvoř `connectors/postgresql.py` – zděď `BaseConnector` a implementuj 3 metody.
-2. Registruj v `connectors/__init__.py`:
-   ```python
-   CONNECTOR_MAP = {
-       "sqlserver":  SqlServerConnector,
-       "postgresql": PostgreSqlConnector,   # ← přidej
-   }
-   ```
-3. Přidej mapování do `def.DataTypeMapping` pro nový `source_type_id`.
-
----
-
-## Příklady: přidání K2 a Oracle
-
-**K2 (SQL Server engine)** — sdílí connector s ostatními SQL Server zdroji, takže jen:
-1. Řádek v `def.SourceDefinitions` se `source_type_id=1` + secrets v KV (viz *Registrace nového on-prem zdroje*).
-2. Šablony `templates/dbt_model_{source_id}_full.sql.j2` (+ `_increment.sql.j2`, pokud nějaký objekt má `write_mode=increment`) — typicky cp ze source 3 a uprav.
-3. `def.DataTypeMapping` pro `source_type_id=1` už existuje, reuse.
-
-**Oracle (hypotetický)** — jiný engine, potřebuje navíc connector:
-1. `connectors/oracle.py` (zděď `BaseConnector`) + registrace v `connectors/__init__.py` (viz *Přidání nového typu zdroje*).
-2. Nový řádek v `def.SourceTypes`, pak `def.SourceDefinitions` s novým `source_type_id`.
-3. **Vyplnit `def.DataTypeMapping` pro nový `source_type_id`** — Oracle má `VARCHAR2`, `NUMBER`, `DATE`, … bez mapování model spadne.
-4. Šablony stejně jako u K2.
+1. Vytvoř `generators/dbt/{name}_generator.py` – zděď `BaseDbtGenerator`.
+2. Implementuj `generate()` (a případně přepiš `validate()` / `post_generate()`).
+3. Registruj v `main.py` v `AVAILABLE_GENERATORS` a `GENERATOR_MAP`.
 
 ### Na co si dát pozor
 
@@ -769,11 +938,4 @@ Model šablony **musí** obsahovat řádek:
 - **`def.DataTypeMapping` je per `source_type_id`** — řádky se mezi typy zdrojů nesdílejí. Nový `source_type_id` = nové řádky (jinak `apply_type_mapping` nic nepřemapuje).
 - **Šablony nemají fallback** — chybějící `dbt_model_{source_id}_{write_mode}.sql.j2` = `FileNotFoundError`. Pro mode, který zdroj reálně nepoužívá, šablonu netřeba.
 - **`active_flag=0` v `def.ObjectDefinitions`** přeskočí objekt v model, contract i selectors generátoru — záznam v metadatech ale zůstává. `--all-active` taky takový objekt ignoruje (filtruje `active_flag=1`), takže deaktivace v def je spolehlivý killswitch napříč všemi generátory.
-
----
-
-## Přidání nového generátoru
-
-1. Vytvoř `generators/dbt/{name}_generator.py` – zděď `BaseDbtGenerator`.
-2. Implementuj `generate()` (a případně přepiš `validate()` / `post_generate()`).
-3. Registruj v `main.py` v `AVAILABLE_GENERATORS` a `GENERATOR_MAP`.
+- **Nový zdroj s views** — introspekce u views nenajde PK ani watermark; hned po prvním `metadata` runu projdi enrich (`--generators enrich`), jinak všechno pojede full/table.

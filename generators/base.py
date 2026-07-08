@@ -5,6 +5,22 @@ import pandas as pd
 from fabric.connection import get_fabric_connection
 
 
+def effective_is_primary_key(custom_val, default_val) -> bool:
+    """
+    Efektivní PK = COALESCE(custom_is_primary_key, default_is_primary_key).
+
+    custom_is_primary_key vlastní uživatel/enrich (NULL = zdědit server-truth,
+    1 = přidat PK, 0 = explicitně odebrat server PK). default_is_primary_key
+    je server-truth z INFORMATION_SCHEMA, refreshovaná každým metadata runem.
+
+    pd.isna pokrývá None i NaN (pandas BIT NULL sloupce vrací NaN).
+    """
+    v = default_val if (custom_val is None or pd.isna(custom_val)) else custom_val
+    if v is None or pd.isna(v):
+        return False
+    return bool(int(v))
+
+
 class BaseGenerator(ABC):
     """
     Abstraktní základní třída pro všechny generátory.
@@ -177,7 +193,8 @@ class BaseDbtGenerator(BaseGenerator):
                 default_column_name, default_data_type,
                 custom_column_name, custom_data_type,
                 max_length, precision, scale,
-                is_nullable, is_primary_key, default_value, column_description
+                is_nullable, default_is_primary_key, custom_is_primary_key,
+                default_value, column_description
             FROM [def].[ColumnDefinitions]
             WHERE object_id = ?
               AND is_active  = 1
