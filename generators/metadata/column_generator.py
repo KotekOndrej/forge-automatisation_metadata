@@ -127,7 +127,7 @@ class ColumnGenerator(BaseMetadataGenerator):
                                 object_id, source_column_name, ordinal_position,
                                 source_data_type, formatted_data_type,
                                 max_length, precision, scale,
-                                is_nullable, is_primary_key, default_value, column_description,
+                                is_nullable, default_is_primary_key, default_value, column_description,
                                 default_column_name, default_data_type,
                                 custom_column_name, custom_data_type,
                                 is_active, is_deleted
@@ -148,21 +148,21 @@ class ColumnGenerator(BaseMetadataGenerator):
                         # view změnil alias (např. valid_from → Valid_From), stored
                         # hodnota se srovná s aktuálním INFO_SCHEMA. Matching řádku
                         # je přes column_id (PK), takže přejmenování je bezpečné.
-                        # is_primary_key je server-truth (jako is_nullable) – refresh
+                        # default_is_primary_key je server-truth (jako is_nullable) – refresh
                         # při každém runu, ať změna PK ve zdroji propadne do contractu
                         # a model unique_key.
                         cursor.execute("""
                             UPDATE [def].[ColumnDefinitions]
                             SET
-                                source_column_name  = ?,
-                                ordinal_position    = ?,
-                                source_data_type    = ?,
-                                formatted_data_type = ?,
-                                max_length          = ?,
-                                precision           = ?,
-                                scale               = ?,
-                                is_nullable         = ?,
-                                is_primary_key      = ?,
+                                source_column_name      = ?,
+                                ordinal_position        = ?,
+                                source_data_type        = ?,
+                                formatted_data_type     = ?,
+                                max_length              = ?,
+                                precision               = ?,
+                                scale                   = ?,
+                                is_nullable             = ?,
+                                default_is_primary_key  = ?,
                                 default_value       = ?,
                                 column_description  = ?,
                                 default_column_name = ?,

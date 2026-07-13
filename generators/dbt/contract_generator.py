@@ -69,7 +69,7 @@ class DbtContractGenerator(BaseDbtGenerator):
                 constraints = []
                 if col.get("is_nullable") == 0:
                     constraints.append("not_null")
-                if col.get("is_primary_key") == 1:
+                if col.get("default_is_primary_key") == 1:
                     constraints.append("primary_key")
 
                 columns.append({

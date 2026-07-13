@@ -169,7 +169,7 @@ class BaseDbtGenerator(BaseGenerator):
                     default_column_name, default_data_type,
                     custom_column_name, custom_data_type,
                     max_length, precision, scale,
-                    is_nullable, is_primary_key, default_value, column_description
+                    is_nullable, default_is_primary_key, default_value, column_description
                 FROM [def].[ColumnDefinitions]
                 WHERE object_id = ?
                   AND is_active  = 1

@@ -97,7 +97,7 @@ class DbtModelGenerator(BaseDbtGenerator):
             obj_type             = (obj_dict.get("object_type") or "").lower()
             dbt_template_mode    = "full" if obj_type == "view" else write_mode
 
-            if cols_df.empty or "is_primary_key" not in cols_df.columns:
+            if cols_df.empty or "default_is_primary_key" not in cols_df.columns:
                 print(f"  ⚠  {obj_name} nemá záznamy v ColumnDefinitions – spusť nejdřív metadata generátor.")
                 results[obj_name] = {"status": "skipped", "reason": "žádné sloupce v ColumnDefinitions"}
                 continue
@@ -135,8 +135,27 @@ class DbtModelGenerator(BaseDbtGenerator):
 
             # PK sloupce → unique_key pro merge.
             # MUSÍ být list (i pro 1 sloupec), jinak dbt composite key rozbije ON klauzuli v MERGE.
-            pk_rows    = cols_df[cols_df["is_primary_key"].astype(bool)]
-            pk_cols    = [r["custom_column_name"] or r["default_column_name"] for _, r in pk_rows.iterrows()]
+            pk_rows = cols_df[cols_df["default_is_primary_key"].astype(bool)]
+            pk_cols = [r["custom_column_name"] or r["default_column_name"] for _, r in pk_rows.iterrows()]
+            if write_mode == "increment":
+                # Ingest přináší jen aktuální záznamy (valid_to = '2999-12-31').
+                # Bronze nikdy neobsahuje historii → MERGE klíč = přirozený klíč
+                # bez obou SCD2 sloupců.
+                pk_cols = [c for c in pk_cols if c.lower() not in ("valid_from", "valid_to")]
+            elif write_mode == "increment_scd2":
+                # Ingest přináší nové i uzavřené verze (valid_from > X OR valid_to > X).
+                # Bronze uchovává historii → MERGE klíč = přirozený klíč + valid_from;
+                # valid_to se vylučuje, protože se při zavírání verze aktualizuje.
+                pk_cols = [c for c in pk_cols if c.lower() != "valid_to"]
+                if not any(c.lower() == "valid_from" for c in pk_cols):
+                    vf_col = next(
+                        (r["custom_column_name"] or r["default_column_name"]
+                         for _, r in cols_df.iterrows()
+                         if (r["custom_column_name"] or r["default_column_name"]).lower() == "valid_from"),
+                        None,
+                    )
+                    if vf_col:
+                        pk_cols.append(vf_col)
             unique_key = "[" + ", ".join(f"'{c}'" for c in pk_cols) + "]" if pk_cols else None
 
             output_dir  = Path(self.output_path) / "models" / "staging_bronze" / source_short / db / schema
@@ -172,7 +191,7 @@ class DbtModelGenerator(BaseDbtGenerator):
             if info["status"] == "skipped":
                 print(f"  ⚠  {obj_name} přeskočen: {info['reason']}")
             else:
-                materialization = "incremental" if info["dbt_mode"] == "increment" else "table"
+                materialization = "incremental" if info["dbt_mode"] in ("increment", "increment_scd2") else "table"
                 mode_glyph      = "↑" if materialization == "incremental" else "⊞"
                 # view override: write_mode='increment' v def, ale dbt mode='full' (table)
                 if info["obj_type"] == "view" and info["write_mode"] == "increment":
