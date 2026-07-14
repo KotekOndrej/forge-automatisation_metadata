@@ -1,0 +1,29 @@
+-- ═══ AUTO-GENERATED — do not edit above this line ═══
+{{ config(materialized='incremental', incremental_strategy='merge', unique_key=<< unique_key >>, on_schema_change='append_new_columns') }}
+
+-- SCD2: unique_key = natural key + valid_from (bez valid_to).
+-- Ingest posílá delta: nové záznamy (valid_from > last_run) i zavřené (valid_to > last_run).
+-- MERGE aktualizuje valid_to u uzavřených verzí a vkládá nové verze.
+
+WITH raw_data AS (
+    SELECT
+        << source_columns >>,
+        log_pipeline_id as log_pipeline_id
+    FROM {{ source('<< source_name >>', '<< table_name >>') }}
+    {% if is_incremental() %}
+    WHERE log_pipeline_id > {{ get_max_log_pipeline_id() }}
+    {% endif %}
+),
+
+raw_max AS (
+    SELECT MAX(log_pipeline_id) AS max_pid FROM raw_data
+),
+
+base AS (
+    SELECT r.*
+    FROM raw_data r
+    INNER JOIN raw_max m ON r.log_pipeline_id = m.max_pid
+)
+-- ═══ CUSTOM CODE — edit below this line ═══
+
+SELECT * FROM base

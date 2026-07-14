@@ -49,14 +49,23 @@ def pull_or_clone(target_config: dict) -> str:
     if os.path.exists(os.path.join(local_path, ".git")):
         print(f"  → Repozitář nalezen: {local_path}")
         print(f"  → Checkout {base_branch} + pull...")
-        _run(["git", "checkout", base_branch], cwd=local_path)
-        _run(["git", "pull", auth_url, base_branch], cwd=local_path)
+
+        # Reset na čistý stav před checkout – repo mohlo zůstat v konfliktním stavu
+        # po předchozím selhaném běhu (stash pop, merge conflict apod.).
+        # Generátor soubory stejně přepíše, takže reset je bezpečný.
+        _run(["git", "reset", "--hard", "HEAD"],  cwd=local_path, check=False)
+        _run(["git", "clean", "-fd"],             cwd=local_path, check=False)
+
+        _run(["git", "checkout", base_branch],    cwd=local_path)
+        _run(["git", "clean", "-fd"],             cwd=local_path, check=False)
+
+        _run(["git", "-c", "credential.helper=", "pull", auth_url, base_branch], cwd=local_path)
         print(f"  ✓ Pull dokončen.")
     else:
         print(f"  → Repozitář nenalezen, spouštím git clone...")
         print(f"  → Cíl: {local_path}")
         os.makedirs(local_path, exist_ok=True)
-        _run(["git", "clone", "--branch", base_branch, auth_url, local_path])
+        _run(["git", "-c", "credential.helper=", "clone", "--branch", base_branch, auth_url, local_path])
         print(f"  ✓ Clone dokončen.")
 
     return local_path
@@ -92,9 +101,25 @@ def commit_and_push(target_config: dict, feature_branch: str, commit_message: st
         print(f"  → Vytvářím novou branch: {feature_branch}")
         _run(["git", "checkout", "-b", feature_branch], cwd=local_path)
 
-    _run(["git", "add", "."],                       cwd=local_path)
+    # DU = "Deleted by Us" – case-konflikt ze stash popu (L01_stage vs l01_stage).
+    # Odstraníme staré uppercase záznamy z indexu; git add . pak přidá lowercase verze.
+    _, status_pre, _ = _run(["git", "status", "--porcelain"], cwd=local_path)
+    du_files = [line[3:].strip() for line in status_pre.splitlines() if line.startswith("DU ")]
+    for f in du_files:
+        _run(["git", "rm", "--cached", f], cwd=local_path, check=False)
+
+    rc, _, add_err = _run(["git", "add", "."], cwd=local_path, check=False)
+    if rc != 0:
+        if "will not add file alias" in add_err:
+            # Přeindexuj models/ – odstraní všechny uppercase záznamy, git add přidá lowercase.
+            print("  → Case-alias konflikt v indexu, přeindexuji models/...")
+            _run(["git", "rm", "-r", "--cached", "--ignore-unmatch", "models"], cwd=local_path)
+            _run(["git", "add", "."], cwd=local_path)
+        else:
+            raise RuntimeError(f"git add selhal:\n{add_err}")
+
     _run(["git", "commit", "-m", commit_message],   cwd=local_path)
-    _run(["git", "push", auth_url, feature_branch], cwd=local_path)
+    _run(["git", "-c", "credential.helper=", "push", auth_url, feature_branch], cwd=local_path)
 
     print(f"  ✓ Push dokončen → branch: {feature_branch}")
     print(f"  ✓ Commit: {commit_message}")
