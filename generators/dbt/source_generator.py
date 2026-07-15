@@ -3,6 +3,7 @@ from pathlib import Path
 
 from generators.base import BaseDbtGenerator
 from fabric.source_definition import resolve_target_schema
+from utils.naming import staging_bronze_dir
 
 
 class DbtSourceGenerator(BaseDbtGenerator):
@@ -21,10 +22,6 @@ class DbtSourceGenerator(BaseDbtGenerator):
         {output_path}/models/staging_bronze/{source_short}/{database}/{schema}/
             _sources.yml
     """
-
-    @property
-    def output_filename(self) -> str:
-        return "_sources.yml"
 
     def generate(self) -> dict:
         # Ověření existence + sběr table names.
@@ -59,7 +56,7 @@ class DbtSourceGenerator(BaseDbtGenerator):
         target_schema = resolve_target_schema(self.source_def, self.database_name, self.schema_name)
         source_name   = f"lh_raw_{target_schema}"
 
-        output_dir = Path(self.output_path) / "models" / "staging_bronze" / source_short / db / schema
+        output_dir = staging_bronze_dir(self.output_path, source_short, db, schema)
         output_dir.mkdir(parents=True, exist_ok=True)
         output_file = output_dir / "_sources.yml"
 

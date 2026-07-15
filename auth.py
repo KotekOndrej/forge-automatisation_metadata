@@ -9,6 +9,8 @@ from azure.identity import (
 from azure.core.credentials import AccessToken, TokenCredential
 import time
 
+from config import AZURE_TENANT_ID
+
 # Scopes
 FABRIC_SCOPE   = "https://database.windows.net/.default"
 DEVOPS_SCOPE   = "499b84ac-1321-427f-aa17-267ca6975798/.default"
@@ -23,12 +25,14 @@ def get_credential() -> TokenCredential:
     Vrátí sdílenou credential.
     1) AzureCliCredential – po `az login` drží ~90 dní bez interakce.
     2) InteractiveBrowserCredential – fallback, když uživatel není přihlášen v az CLI.
+       tenant_id pinned na firemní tenant, aby přihlášení neskončilo v jiném
+       (osobním/guest) tenantu uživatele.
     """
     global _credential
     if _credential is None:
         _credential = ChainedTokenCredential(
             AzureCliCredential(),
-            InteractiveBrowserCredential(),
+            InteractiveBrowserCredential(tenant_id=AZURE_TENANT_ID),
         )
     return _credential
 

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from generators.base import BaseDbtGenerator
 from fabric.connection import get_fabric_connection
+from utils.naming import bronze_model_name
 
 
 HEADER = (
@@ -51,10 +52,6 @@ class DbtBronzeSelectorsGenerator(BaseDbtGenerator):
 
     target = "bronze"
 
-    @property
-    def output_filename(self) -> str:
-        return "selectors.yml"
-
     def generate(self) -> dict:
         rows = self._load_buckets_with_objects()
 
@@ -67,7 +64,7 @@ class DbtBronzeSelectorsGenerator(BaseDbtGenerator):
                 "label":       r["bucket_label"],
                 "models":      [],
             })
-            model_name = _derive_bronze_model_name(
+            model_name = bronze_model_name(
                 r["target_table_name"],
                 r["source_db_name"],
                 r["source_schema_name"],
@@ -92,7 +89,7 @@ class DbtBronzeSelectorsGenerator(BaseDbtGenerator):
                 },
             })
 
-        output_file = Path(self.output_path) / self.output_filename
+        output_file = Path(self.output_path) / "selectors.yml"
         output_file.parent.mkdir(parents=True, exist_ok=True)
 
         body = yaml.dump(
@@ -162,17 +159,3 @@ class DbtBronzeSelectorsGenerator(BaseDbtGenerator):
             return [dict(zip(cols, r)) for r in cursor.fetchall()]
         finally:
             conn.close()
-
-
-# ────────────────────────────────────────────────────────────
-# Helper – stejná konvence jako DbtModelGenerator
-# ────────────────────────────────────────────────────────────
-
-def _derive_bronze_model_name(target_table: str, db: str, schema: str) -> str:
-    """
-    Bronze model name dle naming convention sdílené s DbtModelGenerator:
-        stg_{target_table}_{db}_{schema}   (vše lowercase)
-    target_table přichází z def.ObjectDefinitions.target_table_name, který je
-    už lowercased.
-    """
-    return f"stg_{target_table.lower()}_{db.lower()}_{schema.lower()}"

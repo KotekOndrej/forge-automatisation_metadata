@@ -1,7 +1,8 @@
 from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 
-from generators.base import BaseDbtGenerator
+from generators.base import BaseDbtGenerator, effective_is_primary_key
+from utils.naming import bronze_model_name, staging_bronze_dir
 from utils.type_formatter import apply_type_mapping
 
 TEMPLATES_DIR    = Path(__file__).parent.parent.parent / "templates"
@@ -23,6 +24,12 @@ class DbtModelGenerator(BaseDbtGenerator):
 
     Žádný fallback – každý zdroj má mít explicitní šablony pro každý mode.
     Pokud šablona neexistuje, vyhodí FileNotFoundError.
+
+    write_mode nabývá hodnot z config.WRITE_MODES (full/increment/increment_scd2/…);
+    nový mode = jen nová šablona dbt_model_{source_id}_{mode}.sql.j2, generátor
+    se nemění. Non-full mode vyžaduje efektivní PK
+    (COALESCE(custom_is_primary_key, default_is_primary_key)) pro unique_key
+    MERGE – bez něj se objekt downgraduje na 'full' šablonu s warningem.
 
     Příklady (source_id 3 = DWH on-prem, 5 = Nielsen, 7 = S4HANA):
         dbt_model_3_full.sql.j2            (DWH on-prem, full table)
@@ -51,10 +58,6 @@ class DbtModelGenerator(BaseDbtGenerator):
             stg_{entity}_{database}_{schema}.sql
     """
 
-    @property
-    def output_filename(self) -> str:
-        return "stg_*.sql"
-
     def generate(self) -> dict:
         env     = _make_jinja_env()
         results = {}
@@ -81,26 +84,63 @@ class DbtModelGenerator(BaseDbtGenerator):
             source_short  = self.source_def["short_name"].lower()
             db            = self.database_name.lower()
             schema        = self.schema_name.lower()
-            table         = obj_dict["target_table_name"].lower()
-            model_name    = f"stg_{table}_{db}_{schema}"
+            model_name    = bronze_model_name(obj_dict["target_table_name"], db, schema)
             target_schema = obj_dict["target_schema_name"]
             source_name   = f"lh_raw_{target_schema}"
             # target_table_name (lowercased) – sedí na Lakehouse tabulku v LH_Raw.
             # source_table_name nese původní case ze zdrojové DB a může se s LH rozcházet.
             table_name    = obj_dict["target_table_name"]
             write_mode    = obj_dict.get("write_mode") or "full"
-
-            # dbt materializace ≠ ingest write_mode.
-            # 'view' objekty mají write_mode='increment' (kvůli ingestu), ale v dbt musí být
-            # materialized='table' (views nemají PK pro MERGE). Override pro template lookup.
-            # object_type je v def.ObjectDefinitions snake_case ('view' / 'base_table').
-            obj_type             = (obj_dict.get("object_type") or "").lower()
-            dbt_template_mode    = "full" if obj_type == "view" else write_mode
+            obj_type      = (obj_dict.get("object_type") or "").lower()   # jen pro report
 
             if cols_df.empty or "default_is_primary_key" not in cols_df.columns:
                 print(f"  ⚠  {obj_name} nemá záznamy v ColumnDefinitions – spusť nejdřív metadata generátor.")
                 results[obj_name] = {"status": "skipped", "reason": "žádné sloupce v ColumnDefinitions"}
                 continue
+
+            # Efektivní PK = COALESCE(custom_is_primary_key, default_is_primary_key).
+            # custom doplňuje uživatel/enrich (typicky u views, kde INFORMATION_SCHEMA
+            # PK constrainty nemá) a přežívá metadata re-runy.
+            pk_cols = [
+                col["custom_column_name"] or col["default_column_name"]
+                for _, col in cols_df.iterrows()
+                if effective_is_primary_key(col.get("custom_is_primary_key"),
+                                            col.get("default_is_primary_key"))
+            ]
+
+            # write_mode-specifická úprava MERGE klíče (SCD2 sloupce):
+            if write_mode == "increment":
+                # Ingest přináší jen aktuální záznamy (valid_to = '2999-12-31').
+                # Bronze nikdy neobsahuje historii → MERGE klíč = přirozený klíč
+                # bez obou SCD2 sloupců.
+                pk_cols = [c for c in pk_cols if c.lower() not in ("valid_from", "valid_to")]
+            elif write_mode == "increment_scd2":
+                # Ingest přináší nové i uzavřené verze (valid_from > X OR valid_to > X).
+                # Bronze uchovává historii → MERGE klíč = přirozený klíč + valid_from;
+                # valid_to se vylučuje, protože se při zavírání verze aktualizuje.
+                # Bez přirozeného klíče se valid_from nepřidává – prázdné pk_cols
+                # spadnou níž do downgrade na full (MERGE jen přes valid_from by kolidoval).
+                pk_cols = [c for c in pk_cols if c.lower() != "valid_to"]
+                if pk_cols and not any(c.lower() == "valid_from" for c in pk_cols):
+                    vf_col = next(
+                        (r["custom_column_name"] or r["default_column_name"]
+                         for _, r in cols_df.iterrows()
+                         if (r["custom_column_name"] or r["default_column_name"]).lower() == "valid_from"),
+                        None,
+                    )
+                    if vf_col:
+                        pk_cols.append(vf_col)
+
+            # dbt template mode: write_mode přímo, POKUD existuje efektivní PK
+            # (MERGE ho potřebuje pro unique_key). Bez PK → downgrade na 'full',
+            # takže se nikdy nevyrenderuje unique_key=None. Žádný view-specific
+            # override: view s doplněným PK legitimně dostane increment šablonu,
+            # view bez PK spadne sem stejně jako dřív.
+            downgraded        = write_mode != "full" and not pk_cols
+            dbt_template_mode = "full" if downgraded else write_mode
+            if downgraded:
+                print(f"  ⚠  {obj_name}: write_mode='{write_mode}' bez efektivního PK → "
+                      f"dbt full/table. Doplň PK přes --generators enrich.")
 
             # Explicitní seznam sloupců.
             # Fabric Lakehouse SQL endpoint je case-sensitive a ingest sloupce lowercasuje
@@ -133,32 +173,12 @@ class DbtModelGenerator(BaseDbtGenerator):
             # (universal pattern pro LH_Raw, ale lokální v load logice té šablony).
             source_columns = (",\n" + _COL_INDENT).join(source_exprs)
 
-            # PK sloupce → unique_key pro merge.
+            # Efektivní PK sloupce → unique_key pro merge.
             # MUSÍ být list (i pro 1 sloupec), jinak dbt composite key rozbije ON klauzuli v MERGE.
-            pk_rows = cols_df[cols_df["default_is_primary_key"].astype(bool)]
-            pk_cols = [r["custom_column_name"] or r["default_column_name"] for _, r in pk_rows.iterrows()]
-            if write_mode == "increment":
-                # Ingest přináší jen aktuální záznamy (valid_to = '2999-12-31').
-                # Bronze nikdy neobsahuje historii → MERGE klíč = přirozený klíč
-                # bez obou SCD2 sloupců.
-                pk_cols = [c for c in pk_cols if c.lower() not in ("valid_from", "valid_to")]
-            elif write_mode == "increment_scd2":
-                # Ingest přináší nové i uzavřené verze (valid_from > X OR valid_to > X).
-                # Bronze uchovává historii → MERGE klíč = přirozený klíč + valid_from;
-                # valid_to se vylučuje, protože se při zavírání verze aktualizuje.
-                pk_cols = [c for c in pk_cols if c.lower() != "valid_to"]
-                if not any(c.lower() == "valid_from" for c in pk_cols):
-                    vf_col = next(
-                        (r["custom_column_name"] or r["default_column_name"]
-                         for _, r in cols_df.iterrows()
-                         if (r["custom_column_name"] or r["default_column_name"]).lower() == "valid_from"),
-                        None,
-                    )
-                    if vf_col:
-                        pk_cols.append(vf_col)
+            # Při downgrade zůstane None – full šablona unique_key nereferencuje.
             unique_key = "[" + ", ".join(f"'{c}'" for c in pk_cols) + "]" if pk_cols else None
 
-            output_dir  = Path(self.output_path) / "models" / "staging_bronze" / source_short / db / schema
+            output_dir  = staging_bronze_dir(self.output_path, source_short, db, schema)
             output_dir.mkdir(parents=True, exist_ok=True)
             output_file = output_dir / f"{model_name}.sql"
 
@@ -179,7 +199,8 @@ class DbtModelGenerator(BaseDbtGenerator):
                 "model_name":     model_name,
                 "path":           str(output_file),
                 "write_mode":     write_mode,           # ingest write_mode z def
-                "dbt_mode":       dbt_template_mode,    # mode použitý pro template (override pro VIEW)
+                "dbt_mode":       dbt_template_mode,    # mode použitý pro template
+                "downgraded":     downgraded,           # write_mode != full, ale chybí efektivní PK
                 "obj_type":       obj_type,
                 "custom_saved":   custom_preserved,
             }
@@ -191,11 +212,12 @@ class DbtModelGenerator(BaseDbtGenerator):
             if info["status"] == "skipped":
                 print(f"  ⚠  {obj_name} přeskočen: {info['reason']}")
             else:
-                materialization = "incremental" if info["dbt_mode"] in ("increment", "increment_scd2") else "table"
+                # Jakýkoliv non-full mode (increment, increment_scd2, …) = incremental-family;
+                # přesný mode je vidět v dbt_mode přes zvolenou šablonu.
+                materialization = "table" if info["dbt_mode"] == "full" else "incremental"
                 mode_glyph      = "↑" if materialization == "incremental" else "⊞"
-                # view override: write_mode='increment' v def, ale dbt mode='full' (table)
-                if info["obj_type"] == "view" and info["write_mode"] == "increment":
-                    note = " [view – ingest=increment, dbt=table]"
+                if info["downgraded"]:
+                    note = f" [downgrade: write_mode={info['write_mode']}, chybí PK → full]"
                 else:
                     note = ""
                 custom_label = " [custom code zachován]" if info["custom_saved"] else ""

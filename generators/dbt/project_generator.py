@@ -26,10 +26,6 @@ class DbtProjectGenerator(BaseDbtGenerator):
       - Pokud dbt_project.yml nemá změny, nezapisuje se vůbec
     """
 
-    @property
-    def output_filename(self) -> str:
-        return "dbt_project.yml"
-
     def validate(self):
         # Generátor nepoužívá object_list / database / schema, pouze output_path
         pass

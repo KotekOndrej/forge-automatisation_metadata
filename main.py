@@ -7,6 +7,7 @@ from connectors import get_connector, LakehouseRawConnector
 from config import get_target_config
 from generators.metadata.object_generator import ObjectGenerator
 from generators.metadata.column_generator import ColumnGenerator
+from generators.metadata.enrich_generator import MetadataEnrichGenerator
 from generators.dbt.model_generator     import DbtModelGenerator
 from generators.dbt.contract_generator  import DbtContractGenerator
 from generators.dbt.source_generator    import DbtSourceGenerator
@@ -21,7 +22,8 @@ from fabric.active_objects             import load_active_object_groups
 # Registr generátorů
 # ============================================================
 GENERATOR_MAP = {
-    "metadata":       ["ObjectGenerator", "ColumnGenerator"],
+    "metadata":       ["ObjectGenerator", "ColumnGenerator", "MetadataEnrichGenerator"],
+    "enrich":         ["MetadataEnrichGenerator"],
     "dbt_model":      ["DbtModelGenerator"],
     "dbt_contract":   ["DbtContractGenerator"],
     "dbt_source":     ["DbtSourceGenerator"],
@@ -30,7 +32,7 @@ GENERATOR_MAP = {
     "bucket_mapping": ["BucketMappingGenerator"],
     "dbt_selectors":  ["DbtBronzeSelectorsGenerator"],
     "all":            [
-        "ObjectGenerator", "ColumnGenerator",
+        "ObjectGenerator", "ColumnGenerator", "MetadataEnrichGenerator",
         "BucketEnsureGenerator",
         "BucketMappingGenerator",
         "DbtContractGenerator", "DbtSourceGenerator", "DbtModelGenerator", "DbtProjectGenerator",
@@ -41,6 +43,7 @@ GENERATOR_MAP = {
 AVAILABLE_GENERATORS = {
     "ObjectGenerator":             ObjectGenerator,
     "ColumnGenerator":             ColumnGenerator,
+    "MetadataEnrichGenerator":     MetadataEnrichGenerator,
     "DbtModelGenerator":           DbtModelGenerator,
     "DbtContractGenerator":        DbtContractGenerator,
     "DbtSourceGenerator":          DbtSourceGenerator,
@@ -79,6 +82,9 @@ parser.add_argument("--all-active",      action="store_true",
                          "Metadata generátory (ObjectGenerator/ColumnGenerator) se přeskočí.")
 parser.add_argument("--generators",      type=str, default="metadata",
                     help=f"Generátory k spuštění (default: metadata). Dostupné: {list(GENERATOR_MAP.keys())}")
+parser.add_argument("--no-interactive",  action="store_true",
+                    help="Enrich generátor se neptá – jen vypíše report s UPDATE snippety. "
+                         "Bez TTY (pipe, plánovaný task) platí automaticky.")
 parser.add_argument("--git",             nargs="?", const="__ALL__", default=None, metavar="TARGET[,TARGET...]",
                     help="Aktivuje Git workflow: pull base branch + commit & push do feature branch + výpis PR URL. "
                          "Volitelně omezí jen na vybrané targety: --git bronze (jen bronze) / "
@@ -327,6 +333,16 @@ for group_db, group_schema, group_objects in groups:
             object_generator = g
         elif name == "ColumnGenerator":
             g = cls(**metadata_kwargs, df_objects=None)
+        elif name == "MetadataEnrichGenerator":
+            # Registry-only (čte/píše jen def.*) – žádný on-prem konektor,
+            # žádný dbt target. Prompt default, --no-interactive/non-TTY → report.
+            g = cls(
+                source_def    = source_def,
+                object_list   = group_objects,
+                database_name = group_db,
+                schema_name   = group_schema,
+                interactive   = not args.no_interactive,
+            )
         elif name == "BucketEnsureGenerator":
             # Interaktivní založení bucketu. Píše do def.BucketInfo (Fabric SQL), žádný
             # dbt target. V --all-active read-only (allow_create=False).
@@ -355,7 +371,7 @@ for group_db, group_schema, group_objects in groups:
         results.append((g, ok))
 
 
-# 6. Git commit + push – per target vybraný v --git, jen pokud generátory daného targetu uspěly
+# 5. Git commit + push – per target vybraný v --git, jen pokud generátory daného targetu uspěly
 if git_targets:
     from git.devops_client import commit_and_push
 
@@ -378,7 +394,7 @@ if git_targets:
         commit_and_push(target_configs[t], feature_branch, commit_msg)
 
 
-# 7. Závěrečný report
+# 6. Závěrečný report
 print("\n" + "=" * 60)
 print("VÝSLEDKY")
 print("=" * 60)

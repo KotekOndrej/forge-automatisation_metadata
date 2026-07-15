@@ -1,4 +1,3 @@
-import pandas as pd
 from generators.base import BaseMetadataGenerator
 from fabric.connection import get_fabric_connection
 from fabric.source_definition import resolve_target_schema, is_lakehouse
@@ -21,11 +20,11 @@ class ObjectGenerator(BaseMetadataGenerator):
         conn_str   = self.connector.build_connection_string(self.credentials, self.database_name)
         df_objects = self.connector.list_objects(conn_str, self.schema_name, self.object_list, self.is_lowercase)
 
-        self.df_objects     = df_objects
-        self.objects_missing = [
-            o for o in self.object_list
-            if normalize_name(o, self.is_lowercase) not in [x.lower() for x in df_objects["object_name"].tolist()]
-        ]
+        self.df_objects = df_objects
+        # Case-insensitive na obou stranách – zdroj s is_lowercase=0 vrací původní
+        # case a rovnat ho proti lowercased názvům by dávalo false-positive.
+        found_names = {x.lower() for x in df_objects["object_name"]}
+        self.objects_missing = [o for o in self.object_list if o.lower() not in found_names]
 
         results       = {}
         target_schema = resolve_target_schema(self.source_def, self.database_name, self.schema_name)

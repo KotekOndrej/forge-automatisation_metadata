@@ -22,10 +22,10 @@ AZURE_TENANT_ID = "c2b7e688-0c29-4bea-9d8a-e4abbd07865c"
 
 # ──────────────────────────────────────────────────────────────
 # dbt cílové repozitáře – multi-target.
-# Klíč = jméno targetu, předává se přes CLI --target (povinný
-# pro dbt generátory, ignorovaný pro metadata generátory).
-# Bronze a silver mohou existovat paralelně, různá volání cílí
-# různé targety. Žádný default – říká se explicitně.
+# Klíč = jméno targetu. Target si určuje každý dbt generátor sám
+# class atributem `target` (BaseDbtGenerator.target, default
+# "bronze"); žádný CLI flag. --git volitelně omezuje, které
+# targety se pushují. Bronze a silver mohou existovat paralelně.
 # ──────────────────────────────────────────────────────────────
 DBT_TARGETS = {
     "bronze": {
@@ -37,3 +37,17 @@ DBT_TARGETS = {
     #     "base_branch": "main",
     # },
 }
+
+# ──────────────────────────────────────────────────────────────
+# Autodetekce inkrementálního watermark sloupce.
+# Uspořádaný seznam kandidátů (lowercase) – první nalezený ve
+# zdrojovém objektu vyhrává a propíše se do ObjectDefinitions.increment_col.
+# ──────────────────────────────────────────────────────────────
+INCREMENTAL_COLUMN_CANDIDATES = ["valid_from"]
+
+# ──────────────────────────────────────────────────────────────
+# Povolené hodnoty ObjectDefinitions.write_mode.
+# Konzumuje: ingest pipeline (DP_ingest_dwh) + strict template lookup
+# dbt_model_{source_id}_{write_mode}.sql.j2 + interaktivní enrich prompt.
+# ──────────────────────────────────────────────────────────────
+WRITE_MODES = ["full", "increment", "increment_scd2"]

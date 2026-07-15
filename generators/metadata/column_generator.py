@@ -1,11 +1,14 @@
 import pandas as pd
-from generators.base import BaseMetadataGenerator
+from config import INCREMENTAL_COLUMN_CANDIDATES
+from generators.base import BaseMetadataGenerator, effective_is_primary_key
 from fabric.connection import get_fabric_connection
 from utils.type_formatter import (
     normalize_name, normalize_object_type, format_data_type, apply_type_mapping, is_empty
 )
 
-INCREMENTAL_COLUMN_NAME = "valid_from"
+# Lowercase set pro O(1) matching v detekční smyčce; pořadí priorit řeší
+# INCREMENTAL_COLUMN_CANDIDATES (první nalezený kandidát v pořadí configu vyhrává).
+_CANDIDATE_SET = {c.lower() for c in INCREMENTAL_COLUMN_CANDIDATES}
 
 
 class ColumnGenerator(BaseMetadataGenerator):
@@ -13,10 +16,19 @@ class ColumnGenerator(BaseMetadataGenerator):
     Načte sloupce ze zdrojové DB a uloží je do def.ColumnDefinitions.
 
     Logika sloupců:
-    - default_column_name  → skript vždy přepisuje (lowercase source_column_name)
-    - default_data_type    → skript vždy přepisuje (formatted + mapped data type)
-    - custom_column_name   → pouze uživatel, skript nikdy nesahá
-    - custom_data_type     → pouze uživatel, skript nikdy nesahá
+    - default_column_name     → skript vždy přepisuje (lowercase source_column_name)
+    - default_data_type       → skript vždy přepisuje (formatted + mapped data type)
+    - default_is_primary_key  → skript vždy přepisuje (server-truth z INFORMATION_SCHEMA)
+    - custom_column_name      → pouze uživatel/enrich, skript nikdy nesahá
+    - custom_data_type        → pouze uživatel/enrich, skript nikdy nesahá
+    - custom_is_primary_key   → pouze uživatel/enrich, skript nikdy nesahá
+                                (NULL = zdědit default, 1 = přidat PK, 0 = odebrat)
+
+    Efektivní PK = COALESCE(custom_is_primary_key, default_is_primary_key).
+
+    Inkrementální watermark: autodetekce podle config.INCREMENTAL_COLUMN_CANDIDATES
+    (dnes 'valid_from'); plní ObjectDefinitions.increment_col jen když je NULL —
+    ručně/enrichem nastavená hodnota má přednost a nikdy se nepřepisuje.
     """
 
     def __init__(self, *args, df_objects: pd.DataFrame = None, **kwargs):
@@ -89,39 +101,49 @@ class ColumnGenerator(BaseMetadataGenerator):
                 # (COALESCE custom, default) – ingest pipeline si z ObjectDefinitions.increment_col
                 # bere effective name pro filtraci dat.
                 cursor.execute("""
-                    SELECT column_id, source_column_name, is_active, is_deleted, custom_column_name
+                    SELECT column_id, source_column_name, is_active, is_deleted,
+                           custom_column_name, custom_is_primary_key
                     FROM [def].[ColumnDefinitions]
                     WHERE object_id = ?
                 """, object_id)
                 existing_rows = {
                     row[1].lower(): {
-                        "column_id":          row[0],
-                        "source_column_name": row[1],
-                        "is_active":          row[2],
-                        "is_deleted":         row[3],
-                        "custom_column_name": row[4],
+                        "column_id":             row[0],
+                        "source_column_name":    row[1],
+                        "is_active":             row[2],
+                        "is_deleted":            row[3],
+                        "custom_column_name":    row[4],
+                        "custom_is_primary_key": row[5],
                     }
                     for row in cursor.fetchall()
                 }
 
-                stats           = {"inserted": [], "updated": [], "deleted": [], "inactive": []}
-                incremental_col = None
+                stats             = {"inserted": [], "updated": [], "deleted": [], "inactive": []}
+                found_candidates  = {}   # lowercase source name → effective name
+                effective_pk_cols = []
 
                 for _, col in src_cols.iterrows():
                     col_name = col["column_name"]
                     existing = existing_rows.get(col_name.lower())
                     vals     = self._prepare_vals(col)
 
-                    # increment_col = effective name (COALESCE custom, default).
+                    # increment_col kandidáti = effective name (COALESCE custom, default).
                     # default je lowercase (z normalize_name), custom může uživatel přejmenovat.
-                    if col_name.lower() == INCREMENTAL_COLUMN_NAME:
-                        incremental_col = (
+                    if col_name.lower() in _CANDIDATE_SET:
+                        found_candidates[col_name.lower()] = (
                             (existing and existing.get("custom_column_name"))
                             or vals["default_column_name"]
                         )
 
+                    # Efektivní PK pro report: custom override (přežívá re-runy)
+                    # má přednost před server-truth z aktuální introspekce.
+                    custom_pk = existing.get("custom_is_primary_key") if existing else None
+                    if effective_is_primary_key(custom_pk, vals["is_primary_key"]):
+                        effective_pk_cols.append(col_name)
+
                     if existing is None:
-                        # INSERT – custom_* zůstávají NULL, vyplní uživatel
+                        # INSERT – custom_* zůstávají NULL (custom_is_primary_key
+                        # implicitně – není v column listu), vyplní uživatel/enrich
                         cursor.execute("""
                             INSERT INTO [def].[ColumnDefinitions] (
                                 object_id, source_column_name, ordinal_position,
@@ -148,27 +170,28 @@ class ColumnGenerator(BaseMetadataGenerator):
                         # view změnil alias (např. valid_from → Valid_From), stored
                         # hodnota se srovná s aktuálním INFO_SCHEMA. Matching řádku
                         # je přes column_id (PK), takže přejmenování je bezpečné.
-                        # default_is_primary_key je server-truth (jako is_nullable) – refresh
-                        # při každém runu, ať změna PK ve zdroji propadne do contractu
-                        # a model unique_key.
+                        # default_is_primary_key je server-truth (jako is_nullable) –
+                        # refresh při každém runu, ať změna PK ve zdroji propadne do
+                        # contractu a model unique_key. Ruční override žije odděleně
+                        # v custom_is_primary_key a re-run ho nikdy nesmaže.
                         cursor.execute("""
                             UPDATE [def].[ColumnDefinitions]
                             SET
-                                source_column_name      = ?,
-                                ordinal_position        = ?,
-                                source_data_type        = ?,
-                                formatted_data_type     = ?,
-                                max_length              = ?,
-                                precision               = ?,
-                                scale                   = ?,
-                                is_nullable             = ?,
-                                default_is_primary_key  = ?,
-                                default_value       = ?,
-                                column_description  = ?,
-                                default_column_name = ?,
-                                default_data_type   = ?,
-                                is_deleted          = 0,
-                                updated_at          = SYSUTCDATETIME()
+                                source_column_name     = ?,
+                                ordinal_position       = ?,
+                                source_data_type       = ?,
+                                formatted_data_type    = ?,
+                                max_length             = ?,
+                                precision              = ?,
+                                scale                  = ?,
+                                is_nullable            = ?,
+                                default_is_primary_key = ?,
+                                default_value          = ?,
+                                column_description     = ?,
+                                default_column_name    = ?,
+                                default_data_type      = ?,
+                                is_deleted             = 0,
+                                updated_at             = SYSUTCDATETIME()
                             WHERE column_id = ?
                         """,
                             col_name,
@@ -199,27 +222,48 @@ class ColumnGenerator(BaseMetadataGenerator):
                         stats["deleted"].append(existing["source_column_name"])
 
                 # Inkrementální sloupec → aktualizuj ObjectDefinitions.
-                # write_mode='increment' platí i pro VIEW – ingest pipeline ho takhle potřebuje
-                # (loaduje delta podle valid_from). Materializaci v dbt řeší model_generator
-                # (pro VIEW vždy 'table' bez ohledu na write_mode).
+                # První nalezený kandidát v pořadí configu vyhrává.
+                # write_mode='increment' platí i pro VIEW – ingest pipeline ho takhle
+                # potřebuje (loaduje delta podle watermark sloupce). dbt stranu řeší
+                # model_generator (bez efektivního PK downgrade na full/table).
+                incremental_col = next(
+                    (found_candidates[c.lower()]
+                     for c in INCREMENTAL_COLUMN_CANDIDATES if c.lower() in found_candidates),
+                    None,
+                )
+
+                # Ručně/enrichem nastavený increment_col má přednost – autodetekce
+                # plní jen NULL. Re-detekci vynutíš: SET increment_col = NULL.
+                cursor.execute(
+                    "SELECT increment_col FROM [def].[ObjectDefinitions] WHERE object_id = ?",
+                    object_id,
+                )
+                current_inc = cursor.fetchone()[0]
+
                 if incremental_col:
-                    cursor.execute("""
-                        UPDATE [def].[ObjectDefinitions]
-                        SET
-                            increment_col = ?,
-                            write_mode    = CASE WHEN write_mode = 'full' THEN 'increment' ELSE write_mode END
-                        WHERE object_id = ?
-                    """, incremental_col, object_id)
+                    if current_inc is None:
+                        cursor.execute("""
+                            UPDATE [def].[ObjectDefinitions]
+                            SET
+                                increment_col = ?,
+                                write_mode    = CASE WHEN write_mode = 'full' THEN 'increment' ELSE write_mode END
+                            WHERE object_id = ?
+                        """, incremental_col, object_id)
+                    elif current_inc.lower() != incremental_col.lower():
+                        # Konflikt jen reportujeme, nikdy nepřepisujeme ruční hodnotu.
+                        stats["increment_conflict"] = (current_inc, incremental_col)
 
                 # Načti finální write_mode z DB pro výpis
                 cursor.execute(
                     "SELECT write_mode FROM [def].[ObjectDefinitions] WHERE object_id = ?",
                     object_id,
                 )
-                stats["write_mode"]      = cursor.fetchone()[0]
-                stats["obj_type"]        = obj_type
-                stats["incremental_col"] = incremental_col
-                results[obj_name]        = stats
+                stats["write_mode"]        = cursor.fetchone()[0]
+                stats["obj_type"]          = obj_type
+                # Finální stav: ruční hodnota (preserve) má přednost před autodetekcí.
+                stats["incremental_col"]   = current_inc or incremental_col
+                stats["effective_pk_cols"] = effective_pk_cols
+                results[obj_name]          = stats
 
         finally:
             conn.close()
@@ -228,8 +272,10 @@ class ColumnGenerator(BaseMetadataGenerator):
 
     def post_generate(self, results: dict):
         for obj_name, stats in results.items():
-            obj_cols = self.df_columns[self.df_columns["object_name"] == obj_name]
-            has_pk   = obj_cols["is_primary_key"].any()
+            # Efektivní PK (COALESCE custom, default) – custom override z registru
+            # se počítá už v generate(); introspekční df tady nestačí.
+            pk_cols  = stats["effective_pk_cols"]
+            has_pk   = bool(pk_cols)
             obj_type = stats["obj_type"]   # už normalizovaný snake_case ('view' / 'base_table')
 
             print(f"\n  ┌─ {obj_name}  [{obj_type}]")
@@ -237,33 +283,29 @@ class ColumnGenerator(BaseMetadataGenerator):
             print(f"  │  ↺ Aktualizováno  : {len(stats['updated'])}")
 
             if has_pk:
-                # PK sloupce v ordinal_position pořadí pro stabilní výpis (= jak
-                # je definuje zdroj). Display source case z INFO_SCHEMA, ne lowercase.
-                pk_cols = (
-                    obj_cols[obj_cols["is_primary_key"] == 1]
-                    .sort_values("ordinal_position")["column_name"]
-                    .tolist()
-                )
-                print(f"  │  ◇ Primární klíče: {', '.join(pk_cols)}")
+                print(f"  │  ◇ Primární klíče (efektivní): {', '.join(pk_cols)}")
             else:
-                if obj_type == "view":
-                    print(f"  │  ⚠  view – PK není definován, lze doplnit ručně v ColumnDefinitions")
-                else:
-                    print(f"  │  ⚠  Tabulka nemá PK – zkontrolujte zdroj nebo doplňte ručně")
+                hint = "view – PK není definován" if obj_type == "view" else "Tabulka nemá PK"
+                print(f"  │  ⚠  {hint} – doplň: --generators enrich (nebo UPDATE custom_is_primary_key)")
 
             if stats["incremental_col"]:
                 print(f"  │  ⟳ Inkrementální sloupec: {stats['incremental_col']}")
 
+            if stats.get("increment_conflict"):
+                old, new = stats["increment_conflict"]
+                print(f"  │  ⚠  autodetekce našla '{new}', ale increment_col='{old}' – "
+                      f"ponechávám (reset: SET increment_col = NULL)")
+
             # write_mode = pokyn pro ingest pipeline (full snapshot vs delta load)
-            # materializace = co dbt vygeneruje (table vs incremental)
-            # Pro view se materializace vždy override'uje na 'table' (PK chybí → MERGE selže)
+            # materializace = co dbt vygeneruje – zrcadlí pravidlo model_generatoru:
+            # increment* šablona jen s efektivním PK, jinak downgrade na full/table.
             write_mode      = stats["write_mode"]
-            is_view         = obj_type == "view"
-            materialization = "table" if is_view else ("incremental" if write_mode == "increment" else "table")
+            downgraded      = write_mode != "full" and not has_pk
+            materialization = "table" if (write_mode == "full" or downgraded) else "incremental"
             mode_glyph      = "⊞" if materialization == "table" else "↑"
             print(f"  │  ⤵ write_mode (ingest)    : {write_mode}")
             print(f"  │  {mode_glyph} materializace (dbt)    : {materialization}"
-                  + ("  ← view override (table místo incremental)" if is_view and write_mode == "increment" else ""))
+                  + ("  ← chybí efektivní PK, dbt spadne na full/table" if downgraded else ""))
 
             if stats["deleted"]:
                 print(f"  │  ✗ Smazáno ze zdroje (is_deleted=1):")
