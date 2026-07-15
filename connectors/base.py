@@ -35,3 +35,14 @@ class BaseConnector(ABC):
         engine = create_engine(url)
         with engine.connect() as conn:
             return pd.read_sql(text(query), conn)
+
+    def list_objects(self, conn_str: str, schema: str, objects: list, is_lowercase: bool) -> pd.DataFrame:
+        """
+        Vrátí DataFrame objektů se sloupci (object_name, object_type).
+
+        Default = introspekce přes get_object_query + run_query (chování on-prem SQL
+        zdrojů). Lakehouse connector to přepíše: objekty, které v INFORMATION_SCHEMA
+        ještě nejsou (data nenalodována), doplní jako předregistrace (object_type=None),
+        aby je ObjectGenerator založil a bucket/ingest mohl běžet.
+        """
+        return self.run_query(conn_str, self.get_object_query(schema, objects, is_lowercase))

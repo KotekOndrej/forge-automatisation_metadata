@@ -2,7 +2,8 @@ import yaml
 from pathlib import Path
 
 from generators.base import BaseDbtGenerator
-from utils.naming import bronze_target_schema, staging_bronze_dir
+from fabric.source_definition import resolve_target_schema
+from utils.naming import staging_bronze_dir
 
 
 class DbtSourceGenerator(BaseDbtGenerator):
@@ -52,7 +53,7 @@ class DbtSourceGenerator(BaseDbtGenerator):
         source_short  = self.source_def["short_name"].lower()
         db            = self.database_name.lower()
         schema        = self.schema_name.lower()
-        target_schema = bronze_target_schema(source_short, db, schema)
+        target_schema = resolve_target_schema(self.source_def, self.database_name, self.schema_name)
         source_name   = f"lh_raw_{target_schema}"
 
         output_dir = staging_bronze_dir(self.output_path, source_short, db, schema)

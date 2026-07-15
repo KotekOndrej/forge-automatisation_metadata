@@ -586,6 +586,12 @@ nerozbijí.
 
 ## Buckety – workflow
 
+0. **(volitelně) `bucket_ensure` generátor** – když pro `(source_id, db, schema)` žádný
+   bucket neexistuje (objekty by spadly jen do DEFAULT), Forge v interaktivním terminálu
+   nabídne bucket založit (menu per-schema / per-database / per-source, s náhledem
+   `bucket_code`) a zapíše ho do `def.BucketInfo`. Ptá se **jednou za běh**. Je součástí
+   `all` (běží před `bucket_mapping`, takže bucket vznikne a hned se do něj mapuje). V
+   ne-TTY / `--all-active` je no-op. Ruční SQL INSERT (bod 1) je alternativa.
 1. **Založit bucket(y)** v `def.BucketInfo` ručně (SQL INSERT) – uveď `bucket_code`,
    `source_definitions_id`, případně `source_database_name`, `source_schema_name`.
 2. **Spustit `bucket_mapping` generátor** – tool podle kritérií v BucketInfo
@@ -840,13 +846,14 @@ framework/
 │
 ├── connectors/
 │   ├── base.py                    # Abstraktní BaseConnector
-│   └── sqlserver.py               # SQL Server implementace
+│   ├── sqlserver.py               # SQL Server implementace
+│   └── lakehouse_raw.py           # Fabric Lakehouse (API/REST_API zdroje, AAD token)
 │
 ├── generators/
 │   ├── base.py                    # Lifecycle + sdílené čtení metadat + effective_is_primary_key
 │   ├── metadata/                  # ObjectGenerator, ColumnGenerator, MetadataEnrichGenerator
 │   ├── dbt/                       # Contract, Model, Source, Project, BronzeSelectors generátory
-│   └── bucket/                    # BucketMappingGenerator (load.BucketMapping pro S2R ingest)
+│   └── bucket/                    # BucketEnsureGenerator (def.BucketInfo) + BucketMappingGenerator (load.BucketMapping)
 │
 ├── templates/                     # Jinja2 šablony pro dbt
 │
@@ -903,6 +910,49 @@ framework/
    }
    ```
 3. Přidej mapování do `def.DataTypeMapping` pro nový `source_type_id`.
+
+### Registrace API/REST_API zdroje (Lakehouse)
+
+API zdroje se **neintrospektují z on-prem DB**, ale z Fabric Lakehouse (`LH_Raw`) přes
+SQL analytics endpoint (OneLake = úložiště dat, SQL endpoint = T-SQL vrstva, kde Forge
+čte `INFORMATION_SCHEMA`). Data dorazí až ingestem (Copy Activity), takže Forge nejdřív
+založí objekty jako **předregistrace** (jen jméno, `object_type` NULL, bez sloupců) a
+metadata doplní až druhý běh po nalodování. Připojení jde přes stejný AAD token jako
+Fabric SQL, žádné Key Vault.
+
+1. **Vlož řádek do `def.SourceDefinitions`** s `format_type='REST_API'` a platným
+   `source_type_id` (např. typ `lakehouse` v `def.SourceType`; `load_source_definition`
+   dělá INNER JOIN na `SourceType`, takže `source_type_id` NESMÍ být NULL).
+   `connection_json` drží připojení + scope:
+   ```json
+   {
+     "sql_endpoint":       "<workspace>.datawarehouse.fabric.microsoft.com",
+     "lakehouse_database": "LH_Raw",
+     "lakehouse_schema":   "api_cdp_dbo",
+     "endpoints":          ["competitions_mattoni1873"]
+   }
+   ```
+   - `endpoints` = **autorita objektů** (1 API = 1, někdy pár tabulek); klíč v JSON, ne sloupec.
+   - `lakehouse_schema` = kam ingest lodí; zároveň `target_schema` pro dbt source.
+   - `short_name` doporučeno s prefixem `api_` (pipeline `contains(output,'api_')`).
+
+2. **Scope je z connection_json, ne z CLI.** Pro API stačí `--source-id` –
+   `--database`/`--schema`/`--objects` se ignorují (Forge vypíše info a v banneru ukáže
+   resolvnutý scope, ať uživatel vidí, s čím pracuje). SQL zdroje běží na CLI jako dnes.
+
+3. **Bootstrap flow:**
+   ```bash
+   forge --source-id <ID> --generators metadata                     # předregistrace (bez sloupců)
+   forge --source-id <ID> --generators bucket_ensure,bucket_mapping # bucket + mapping
+   #  → pusť ingest pipeline (DP_orchestration) → data v LH_Raw.<lakehouse_schema>
+   forge --source-id <ID> --generators metadata                     # doplní object_type + sloupce
+   forge --source-id <ID> --generators dbt_model,dbt_contract,dbt_source,dbt_project,dbt_selectors
+   ```
+   Cyklus se nezacyklí, protože `bucket_mapping` potřebuje jen `object_id` (sloupce ignoruje).
+
+4. `object_type` předregistrace se ukládá jako `NULL` (nebo `'unset'`, když sloupec
+   `def.ObjectDefinitions.object_type` má NOT NULL constraint – viz `PREREGISTERED_OBJECT_TYPE`
+   v `object_generator.py`). Re-run po ingestu ho přepíše na `base_table`/`view`.
 
 ### Přidání nového dbt targetu (např. silver)
 

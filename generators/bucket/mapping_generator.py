@@ -1,4 +1,5 @@
 from generators.base import BaseGenerator
+from generators.bucket.queries import load_matching_buckets, load_default_bucket_id
 from fabric.connection import get_fabric_connection
 
 
@@ -81,8 +82,8 @@ class BucketMappingGenerator(BaseGenerator):
             cursor = conn.cursor()
 
             raw_type_id       = self._load_table_type_id(cursor)
-            matching_buckets  = self._load_matching_buckets(cursor, source_id, db, schema)
-            default_bucket_id = self._load_default_bucket_id(cursor)
+            matching_buckets  = load_matching_buckets(cursor, source_id, db, schema)
+            default_bucket_id = load_default_bucket_id(cursor)
             conn.commit()
 
             results = {}
@@ -172,44 +173,6 @@ class BucketMappingGenerator(BaseGenerator):
         if row is None:
             raise RuntimeError("def.ObjectType neobsahuje label 'TABLE'. Doplň ho.")
         return row[0]
-
-    def _load_matching_buckets(self, cursor, source_id: int, db: str, schema: str) -> list[dict]:
-        """
-        Aktivní buckety, jejichž kritéria sedí na (source_id, db, schema).
-
-        Pravidla:
-          - NULL pole = wildcard pro daný rozměr.
-          - Bucket musí mít ALESPOŇ JEDNO kritérium NOT NULL.
-            Bucket s wildcardem na všem = "matchni cokoliv" = fakticky DEFAULT.
-            Tyhle případy se z poolu vyloučí, ať se omylem nevyrobí mapping
-            do "prázdných" bucketů (typicky čerstvě založený řádek bez kritérií).
-          - Bucket s code='DEFAULT' je vyloučen vždy – řeší se jako fallback
-            v generate() až když explicit match nic nevrátí.
-        """
-        cursor.execute("""
-            SELECT bucket_id, bucket_code, bucket_label,
-                   source_definitions_id, source_database_name, source_schema_name
-            FROM [def].[BucketInfo]
-            WHERE active_flag = 1
-              AND (bucket_code IS NULL OR bucket_code <> 'DEFAULT')
-              AND (source_definitions_id IS NOT NULL
-                OR source_database_name  IS NOT NULL
-                OR source_schema_name    IS NOT NULL)
-              AND (source_definitions_id IS NULL OR source_definitions_id = ?)
-              AND (source_database_name  IS NULL OR LOWER(source_database_name) = ?)
-              AND (source_schema_name    IS NULL OR LOWER(source_schema_name)   = ?)
-        """, source_id, db, schema)
-        cols = [c[0] for c in cursor.description]
-        return [dict(zip(cols, r)) for r in cursor.fetchall()]
-
-    def _load_default_bucket_id(self, cursor) -> int | None:
-        cursor.execute("""
-            SELECT TOP 1 bucket_id
-            FROM [def].[BucketInfo]
-            WHERE bucket_code = 'DEFAULT' AND active_flag = 1
-        """)
-        row = cursor.fetchone()
-        return row[0] if row else None
 
     def _load_object(self, cursor, source_id: int, db: str, schema: str, obj_name: str):
         cursor.execute("""

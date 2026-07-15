@@ -39,6 +39,17 @@ class ColumnGenerator(BaseMetadataGenerator):
         conn_str   = self.connector.build_connection_string(self.credentials, self.database_name)
         query      = self.connector.get_column_query(self.schema_name, self.object_list, self.is_lowercase)
         df_columns = self.connector.run_query(conn_str, query)
+
+        # Předregistrace (API/Lakehouse): data ještě nenalodovaná → INFO_SCHEMA.COLUMNS
+        # nevrátí nic. Sloupce se doplní až po ingestu (re-run metadata). Skip bez chyby,
+        # ať nepadneme na prázdném df (chybějící sloupce pro filtrování / _enrich).
+        if df_columns.empty:
+            self.df_columns = df_columns
+            names = self.df_objects["object_name"].tolist() if self.df_objects is not None else self.object_list
+            for name in names:
+                print(f"  ⚠  {name}: zatím žádné sloupce (data nenalodována) – přeskakuji, doplní se po ingestu.")
+            return {}
+
         df_columns = self._enrich(df_columns)
 
         self.df_columns = df_columns

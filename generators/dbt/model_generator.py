@@ -108,6 +108,29 @@ class DbtModelGenerator(BaseDbtGenerator):
                                             col.get("default_is_primary_key"))
             ]
 
+            # write_mode-specifická úprava MERGE klíče (SCD2 sloupce):
+            if write_mode == "increment":
+                # Ingest přináší jen aktuální záznamy (valid_to = '2999-12-31').
+                # Bronze nikdy neobsahuje historii → MERGE klíč = přirozený klíč
+                # bez obou SCD2 sloupců.
+                pk_cols = [c for c in pk_cols if c.lower() not in ("valid_from", "valid_to")]
+            elif write_mode == "increment_scd2":
+                # Ingest přináší nové i uzavřené verze (valid_from > X OR valid_to > X).
+                # Bronze uchovává historii → MERGE klíč = přirozený klíč + valid_from;
+                # valid_to se vylučuje, protože se při zavírání verze aktualizuje.
+                # Bez přirozeného klíče se valid_from nepřidává – prázdné pk_cols
+                # spadnou níž do downgrade na full (MERGE jen přes valid_from by kolidoval).
+                pk_cols = [c for c in pk_cols if c.lower() != "valid_to"]
+                if pk_cols and not any(c.lower() == "valid_from" for c in pk_cols):
+                    vf_col = next(
+                        (r["custom_column_name"] or r["default_column_name"]
+                         for _, r in cols_df.iterrows()
+                         if (r["custom_column_name"] or r["default_column_name"]).lower() == "valid_from"),
+                        None,
+                    )
+                    if vf_col:
+                        pk_cols.append(vf_col)
+
             # dbt template mode: write_mode přímo, POKUD existuje efektivní PK
             # (MERGE ho potřebuje pro unique_key). Bez PK → downgrade na 'full',
             # takže se nikdy nevyrenderuje unique_key=None. Žádný view-specific

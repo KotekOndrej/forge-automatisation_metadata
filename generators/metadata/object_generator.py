@@ -1,7 +1,14 @@
 from generators.base import BaseMetadataGenerator
 from fabric.connection import get_fabric_connection
-from utils.naming import bronze_target_schema
+from fabric.source_definition import resolve_target_schema, is_lakehouse
 from utils.type_formatter import normalize_name, normalize_object_type
+
+
+# object_type předregistrace (API/Lakehouse objekt bez nalodovaných dat → connector
+# vrátí object_type=None). Ukládáme NULL, protože def.ObjectDefinitions.object_type je
+# nullable (legacy řádky NULL mají). Pokud by na sloupci byl NOT NULL constraint, přepni
+# na 'unset' – re-run po ingestu ho stejně přepíše na 'base_table'/'view'.
+PREREGISTERED_OBJECT_TYPE = None   # ← změň na 'unset', pokud object_type neunese NULL
 
 
 class ObjectGenerator(BaseMetadataGenerator):
@@ -11,8 +18,7 @@ class ObjectGenerator(BaseMetadataGenerator):
 
     def generate(self) -> dict:
         conn_str   = self.connector.build_connection_string(self.credentials, self.database_name)
-        query      = self.connector.get_object_query(self.schema_name, self.object_list, self.is_lowercase)
-        df_objects = self.connector.run_query(conn_str, query)
+        df_objects = self.connector.list_objects(conn_str, self.schema_name, self.object_list, self.is_lowercase)
 
         self.df_objects = df_objects
         # Case-insensitive na obou stranách – zdroj s is_lowercase=0 vrací původní
@@ -21,7 +27,7 @@ class ObjectGenerator(BaseMetadataGenerator):
         self.objects_missing = [o for o in self.object_list if o.lower() not in found_names]
 
         results       = {}
-        target_schema = bronze_target_schema(self.source_def["short_name"], self.database_name, self.schema_name)
+        target_schema = resolve_target_schema(self.source_def, self.database_name, self.schema_name)
 
         conn = get_fabric_connection(write=True)
         try:
@@ -29,8 +35,11 @@ class ObjectGenerator(BaseMetadataGenerator):
 
             for _, obj_row in df_objects.iterrows():
                 obj_name        = obj_row["object_name"]
-                # INFORMATION_SCHEMA vrací 'BASE TABLE' / 'VIEW'; konvence frameworku je snake_case
-                obj_type        = normalize_object_type(obj_row["object_type"])   # → 'base_table' / 'view'
+                # INFORMATION_SCHEMA vrací 'BASE TABLE' / 'VIEW'; konvence frameworku je snake_case.
+                # Předregistrace (API/Lakehouse bez dat) → connector vrátí None → object_type
+                # zůstane NULL (nebo PREREGISTERED_OBJECT_TYPE); re-run po ingestu ho přepíše.
+                obj_type        = normalize_object_type(obj_row["object_type"])   # → 'base_table' / 'view' / None
+                obj_type        = obj_type if obj_type else PREREGISTERED_OBJECT_TYPE
                 stored_obj_name = normalize_name(obj_name, self.is_lowercase)
 
                 cursor.execute("""
@@ -125,7 +134,7 @@ class ObjectGenerator(BaseMetadataGenerator):
         inserted   = [k for k, v in results.items() if v["status"] == "inserted"]
         existing   = [k for k, v in results.items() if v["status"] == "exists"]
         conflicts  = [(k, v) for k, v in results.items() if v["status"] == "target_conflict"]
-        target_schema = bronze_target_schema(self.source_def["short_name"], self.database_name, self.schema_name)
+        target_schema = resolve_target_schema(self.source_def, self.database_name, self.schema_name)
 
         if inserted:
             print(f"  ✓ Nově vloženo ({len(inserted)}):")
@@ -147,3 +156,7 @@ class ObjectGenerator(BaseMetadataGenerator):
             print(f"  ✗ Nenalezeno ve zdroji ({len(self.objects_missing)}):")
             for obj in self.objects_missing:
                 print(f"     - {obj}")
+
+        if inserted and is_lakehouse(self.source_def):
+            print(f"  ℹ  Lakehouse/API zdroj: objekty založeny jako předregistrace (object_type prázdný, bez sloupců).")
+            print(f"     Po nalodování dat (ingest pipeline) spusť `--generators metadata` znovu – doplní se object_type + sloupce.")
