@@ -4,19 +4,22 @@ Python nástroj pro automatickou introspekci on-premise databází, ukládání 
 
 **Jak číst tenhle dokument:**
 
-- **Používáš forge** (introspekce, doplnění metadat, generování dbt) → kapitoly [Instalace a setup](#instalace-a-setup) a [Použití](#použití).
+- **Používáš forge** (introspekce, doplnění metadat, generování dbt) → [Centrální instalace](#centrální-instalace-na-pbits-forge) a [Použití](#použití).
 - **Spravuješ metadata registr nebo buckety** → [Datový model](#datový-model-fabric-sql-db) a [Buckety – workflow](#buckety--workflow).
 - **Rozšiřuješ framework** (nový zdroj, šablona, generátor) → [Šablony](#šablony-templates) a [Rozšíření frameworku](#rozšíření-frameworku).
 
 ## Obsah
 
 1. [Jak to funguje](#jak-to-funguje)
-2. [Instalace a setup](#instalace-a-setup) — centrální `forge` na PBITS, dev clone, konfigurace
-3. [Použití](#použití) — základní běhy, enrich, `--all-active`, Git workflow, CLI reference
-4. [Datový model](#datový-model-fabric-sql-db) — tabulky `def.*` / `load.*`, kdo je plní a kdo čte
-5. [Buckety – workflow](#buckety--workflow) — založení, matching, selectors, konzolové scénáře
-6. [Šablony](#šablony-templates) — jak fungují Jinja2 šablony dbt modelů
-7. [Rozšíření frameworku](#rozšíření-frameworku) — nový zdroj, target, konektor, generátor + na co si dát pozor
+2. [Pojmy (slovníček)](#pojmy-slovníček) — co je target, flag, generátor, bucket, write_mode…
+3. [Centrální instalace na PBITS](#centrální-instalace-na-pbits-forge) — `forge`, reinstalace, per-user setup, běžné použití
+4. [Setup pro uživatele](#setup-pro-uživatele-per-user) — per-user config (`forge init`) + dev clone
+5. [Konfigurace](#konfigurace--kam-co-patří) — kam patří secrets, shared config, local config
+6. [Použití](#použití) — přehled generátorů/flagů/targetů + příklady, enrich, `--all-active`, Git workflow
+7. [Datový model](#datový-model-fabric-sql-db) — tabulky `def.*` / `load.*`, kdo je plní a kdo čte
+8. [Buckety – workflow](#buckety--workflow) — založení, matching, selectors, konzolové scénáře
+9. [Šablony](#šablony-templates) — jak fungují Jinja2 šablony dbt modelů
+10. [Rozšíření frameworku](#rozšíření-frameworku) — nový zdroj, target, konektor, generátor + na co si dát pozor
 
 ---
 
@@ -46,13 +49,37 @@ Framework tedy **žádná data nepřesouvá** — vyrábí metadata a dbt artefa
 
 ---
 
-## Instalace a setup
+## Pojmy (slovníček)
 
-### Centrální instalace na PBITS (`forge`)
+Nejčastější termíny — když na některý dál narazíš, tady je jednou větou.
 
-Doporučený způsob pro sdílenou stanici **PBITS**: jedna instalace na `D:\Programs\fabric_framework`,
+| Pojem | Co to je |
+|---|---|
+| **forge** | Globální příkaz, kterým se tool na PBITS spouští (`forge --source-id …`). V dev clonu totéž jako `python main.py`. |
+| **generátor** | Modul, který z metadat něco vyrobí — zápis do registru, dbt soubory, bucket mapping, selektory. Vybíráš přes `--generators`. |
+| **flag** | Přepínač příkazové řádky (začíná `--`), např. `--source-id`, `--all-active`, `--git`. Přehled v [CLI flagy](#cli-flagy). |
+| **zdroj (source)** | Zdrojový systém (DWH, K2, S4HANA…). Řádek v `def.SourceDefinitions`, v CLI ho určuje `--source-id` / `--source-name`. |
+| **objekt** | Jedna tabulka nebo view ze zdroje. Řádek v `def.ObjectDefinitions`. |
+| **registr / metadata tabulky** | Tabulky `def.*` a `load.*` ve Fabric SQL DB (`DB_Config`) — popis zdrojů/objektů/sloupců, ne byznys data. Jediný zdroj pravdy. |
+| **introspekce** | Načtení struktury zdroje (objekty, sloupce, typy, PK) do registru. Dělá `--generators metadata`. |
+| **enrich** | Ruční doplnění metadat, která introspekce nezjistí (PK u views, inkrementální sloupec). Viz [Doplnění metadat](#doplnění-metadat-která-introspekce-nezjistí-enrich). |
+| **target** | Cílové dbt repo, kam generátor zapisuje (`bronze`, výhledově `silver`). Určuje si ho každý generátor sám; `--git` volitelně omezuje push. |
+| **write_mode** | Jak se objekt loaduje: `full` (celý snapshot) / `increment` (delta) / `increment_scd2` (delta + historie). |
+| **increment_col** | Watermark sloupec, podle kterého ingest bere delta (typicky `valid_from`). |
+| **efektivní PK** | Výsledný primární klíč objektu = `COALESCE(custom_is_primary_key, default_is_primary_key)`. Pohání `unique_key` v dbt MERGE. |
+| **bucket** | Jednotka exekuce — sada objektů, která se v daném okamžiku loaduje/transformuje. `def.BucketInfo` + `load.BucketMapping`. |
+| **contract** | dbt `schema.yml` s datovými typy a constrainty (PK, not_null) pro model. Generuje `dbt_contract`. |
+| **selector** | Skupina modelů v `selectors.yml` pro `dbt run --selector bucket_<id>`. Generuje `dbt_selectors`. |
+
+---
+
+## Centrální instalace na PBITS (`forge`)
+
+Aby byla zachovaná integrita verzí, existuje jedna instalace na **PBITS**: `D:\Programs\fabric_framework`,
 ze které tool spouští **každý uživatel** přes globální příkaz `forge`. Žádné klonování per-vývojář,
-update na nejnovější verzi jedním příkazem.
+update na nejnovější verzi je pak možné jedním příkazem.
+
+Zapouzdření a soubory k jednotné instalaci jsou tyto:
 
 ```
 D:\Programs\fabric_framework\        ← git clone framework repa (= install root)
@@ -66,11 +93,11 @@ D:\Programs\fabric_framework\        ← git clone framework repa (= install roo
 └── config\local.py                  ← fallback config (gitignored)
 ```
 
-Per-user stav je **mimo** install adresář (přežije update): `%USERPROFILE%\.forge\local.py`
+Dále si pak každý vývojář musí řešit per-user soubory **mimo** install adresář (přežije update): `%USERPROFILE%\.forge\local.py`
 (osobní cesty k dbt checkoutům) + `%USERPROFILE%\.azure` (`az login` cache).
 Umístění `.forge` adresáře jde přebít env proměnnou `FORGE_CONFIG_DIR`.
 
-#### Bootstrap (jednou na stanici)
+### Jak přeinstalovat centrální instalaci v případě problému (jednou na stanici)
 
 ```powershell
 # 1) Klon + závislosti – bez admina (kdokoli s právem zápisu na D:)
@@ -91,65 +118,51 @@ D:\Programs\fabric_framework\scripts\add-to-path.ps1
 > `git config --global --add safe.directory D:/Programs/fabric_framework`.
 > `forge update` potřebuje funkční git credentials k `framework` originu (Git Credential Manager / PAT).
 
-#### Per-user setup (každý uživatel jednou)
-
-```powershell
-forge init      # vytvoří %USERPROFILE%\.forge\local.py
-#               → uprav cestu k dbt-bronze, např. LOCAL_REPO_PATHS = {"bronze": r"D:\DBT\Mikulenka\fabric-dbt-bronze"}
-az login        # ~90 dní; žádný admin
-```
-
-> Metadata-only běhy (`--generators metadata`) `forge init` ani `local.py` **nepotřebují** –
-> config se načítá lazy, je potřeba až pro dbt generátory.
-
-#### Běžné použití a update
-
-```powershell
-forge --source-id 3 --database L01_Stage --schema sap --objects Material --generators all
-forge --version       # vypíše nainstalovaný git SHA
-forge update          # stáhne nejnovější verzi + doinstaluje závislosti (bez admina, bez az login)
-```
-
-`forge update` aktualizuje na upstream **aktuálně checknuté větve**. Čerstvá instalace klonuje
-`main` (default branch), takže update standardně táhne `origin/main`.
-
-> Pokud byl install historicky naklonovaný na feature větvi, přepni ho na main jednou:
+> Centrální instalace umí brát jako hlavní jakoukoliv větev. Default je main. Pokud bz byl install potřeba z jiné feature větve, přepni ho.
 > ```powershell
 > git -C D:\Programs\fabric_framework fetch origin
 > git -C D:\Programs\fabric_framework checkout main
 > forge update          # od teď táhne origin/main
 > ```
 
-### Setup pro vývoj frameworku (dev clone)
+### Update centrální instalace
 
-Pro práci na samotném frameworku (ne pro běžné používání – to řeší `forge` výše).
-V dev clonu se spouští `python main.py` — **argumenty jsou identické s `forge`**,
-příklady v tomhle dokumentu fungují 1:1.
+```powershell
+forge update          # stáhne nejnovější verzi + doinstaluje závislosti (bez admina, bez az login), provede udpate pro všechnz uživatele na stanici
+forge --version       # vypíše nainstalovaný git SHA
+```
 
-1. **Instalace**
-   ```powershell
-   pip install -r requirements.txt
-   ```
-   Závislosti:
-   - Python 3.10+
-   - ODBC Driver 18 for SQL Server
-   - `git` nainstalovaný a dostupný v PATH
-   - Azure CLI (`az`)
-   - Přístup do Key Vaultu `prd-fabric-kfqj-kv-1` (role *Key Vault Secrets User* nebo vyšší) — bez něj framework nepřečte credentials zdrojových DB
+`forge update` aktualizuje na upstream **aktuálně checknuté větve**. Čerstvá instalace klonuje
+`main` (default branch), takže update standardně táhne `origin/main`.
 
-2. **Lokální konfigurace**
-   ```powershell
-   Copy-Item config\local.py.example config\local.py
-   ```
-   V `config/local.py` uprav `LOCAL_REPO_PATHS` na své lokální cesty.
+---
 
-3. **Azure přihlášení**
-   ```powershell
-   az login
-   ```
-   Cache drží ~90 dní. Framework si tahá AAD tokeny přes `AzureCliCredential` automaticky.
+## Setup pro uživatele (per-user)
 
-### Konfigurace – kam co patří
+Každý, kdo `forge` na PBITS používá, si **jednou** nastaví svůj per-user config — bez admina:
+
+```powershell
+forge init      # vytvoří %USERPROFILE%\.forge\local.py
+#               → jdi do souboru a uprav si cestu k dbt-bronze, např. LOCAL_REPO_PATHS = {"bronze": r"D:\DBT\Mikulenka\fabric-dbt-bronze"}
+az login        # přihlásí tě na ~90 dní
+```
+
+### Práce na frameworku (dev clone)
+
+Jen když vyvíjíš **samotný framework** (ne pro běžné používání – to řeší `forge` výše).
+V dev clonu se spouští `python main.py` — argumenty jsou identické s `forge`, příklady
+v dokumentu fungují 1:1.
+
+1. **Instalace** — `pip install -r requirements.txt`. Závislosti: Python 3.10+, ODBC Driver 18
+   for SQL Server, `git` v PATH, Azure CLI (`az`) a přístup do Key Vaultu `prd-fabric-kfqj-kv-1`
+   (role *Key Vault Secrets User* nebo vyšší — bez něj framework nepřečte credentials zdrojů).
+2. **Lokální konfigurace** — `Copy-Item config\local.py.example config\local.py` a uprav
+   `LOCAL_REPO_PATHS` na své cesty.
+3. **Azure přihlášení** — `az login` (viz výše).
+
+---
+
+## Konfigurace – kam co patří
 
 | Hodnota | Kam | Důvod |
 |---------|-----|-------|
@@ -163,6 +176,56 @@ příklady v tomhle dokumentu fungují 1:1.
 ---
 
 ## Použití
+
+Nejdřív přehled **co lze spustit a jak** (generátory, flagy, kam to zapisuje), pak **příklady**.
+
+### Dostupné generátory
+
+| Hodnota `--generators` | Co spustí |
+|---|---|
+| `metadata` (default) | ObjectGenerator + ColumnGenerator + MetadataEnrichGenerator |
+| `enrich` | MetadataEnrichGenerator (doplnění PK / increment / write_mode — prompt, s `--no-interactive` report) |
+| `dbt_contract` | DbtContractGenerator |
+| `dbt_model` | DbtModelGenerator |
+| `dbt_source` | DbtSourceGenerator |
+| `dbt_project` | DbtProjectGenerator |
+| `bucket_mapping` | BucketMappingGenerator (píše do `load.BucketMapping`) |
+| `dbt_selectors` | DbtBronzeSelectorsGenerator (generuje `selectors.yml` z BucketMapping) |
+| `all` | Všechno v pořadí (vč. bucket_mapping a dbt_selectors) |
+
+### CLI flagy
+
+| Flag | Povinný | Co dělá |
+|------|---------|---------|
+| `--source-id` / `--source-name` | Ano (alespoň jeden) | Identifikace zdroje v `def.SourceDefinitions` |
+| `--objects` | Ano (bez `--all-active`) | Seznam objektů čárkou (`Customer,Order`). |
+| `--database` | Ano (bez `--all-active`) | Název databáze na zdroji. S `--all-active` volitelný — pokud chybí, slouží jako wildcard. |
+| `--schema` | Ne (default `dbo`) | S `--all-active` volitelný a slouží jako wildcard, jinak default `dbo`. |
+| `--all-active` | Ne | Místo `--objects` vezmi všechny aktivní objekty (`active_flag=1`) z `def.ObjectDefinitions` v scope. Nelze kombinovat s `--objects` ani `--git`. Metadata generátory se přeskočí (enrich ne). |
+| `--generators` | Ne (default `metadata`) | Které generátory spustit. Target určuje sám generátor. |
+| `--no-interactive` | Ne | Enrich generátor se neptá — jen vypíše report s UPDATE snippety. Bez TTY (pipe, plánovaný task) platí automaticky. |
+| `--git [target,...]` | Ne (default vypnuto) | Aktivuje pull + push. Bez hodnoty = všechny targety generátorů. S hodnotou = jen vybrané. Bez flagu = jen lokální zápis. |
+| `--branch` | Ne | Vlastní jméno feature branch (jinak auto-gen `dbt-gen/{source}/{db}/{schema}/{date}`) |
+| `--commit-message` | Ne | Vlastní zpráva pro Git commit |
+
+### Targety – kam který generátor zapisuje
+
+Každý dbt generátor má fixní target přes class atribut `target`:
+
+| Generátor | `target` |
+|-----------|----------|
+| `DbtContractGenerator` | `bronze` |
+| `DbtModelGenerator` | `bronze` |
+| `DbtSourceGenerator` | `bronze` |
+| `DbtProjectGenerator` | `bronze` |
+| `DbtBronzeSelectorsGenerator` | `bronze` |
+| `DbtSilverModelGenerator` *(v budoucnu)* | `silver` |
+
+`BucketMappingGenerator` a `MetadataEnrichGenerator` zapisují do Fabric SQL DB,
+nemají `target` a `--git` se jich netýká.
+
+Framework si automaticky podle vybraných generátorů vytáhne potřebné targety
+a vyrobí pull/push per unique target. Žádný `--target` CLI flag.
 
 ### Základní běhy (bez Git operací, lokální zápis)
 
@@ -201,13 +264,55 @@ forge --source-id 3 --all-active --generators enrich
 forge --source-id 3 --all-active --generators enrich --no-interactive
 ```
 
-**Chování promptu:**
+#### Dotazovací proces (prompt režim)
 
-- `Enter` = beze změny — otázku i celý objekt lze přeskočit; objekt pak zůstane
-  ve stávajícím stavu (`full` / table) a příští report ho znovu nahlásí.
-- `-` = explicitně žádný PK / zrušit increment.
-- Bez TTY (pipe, plánovaný task) se automaticky použije report režim — běh se
-  nikdy nezasekne na čekání na vstup.
+Enrich se ptá jen u objektů, kterým chybí efektivní PK nebo increment pravidlo.
+U každého nejdřív vypíše hlavičku a **očíslovaný seznam sloupců**:
+
+```
+┌─ customer_v  [view]  object_id=340
+│  write_mode=full  increment_col=—  PK=—
+│    1. entity_id        varchar(250)         [PK]
+│    2. customer_code    varchar(250)
+│    3. billing_block    varchar(250) NULL
+```
+
+`[PK]` = sloupec už primárním klíčem je, `NULL` = sloupec je nullable. Pak přijdou
+**tři otázky za sebou** a nakonec potvrzení.
+
+**1) PK sloupce** (lze vybrat víc najednou)
+```
+│  PK sloupce (čísla/názvy oddělené čárkou | Enter=beze změny | '-'=žádný PK):
+```
+- Zadáš `1,2` (čísla) nebo `entity_id, customer_code` (názvy, case-insensitive).
+- `Enter` = nechat beze změny, `-` = žádný PK.
+- Výběr je **kompletní** PK objektu (co nevybereš, PK nebude). Chybné číslo/název → zeptá se znovu.
+- Nullable sloupec ve výběru → varování (contract mu dá `not_null`, ověř, že zdroj v tom sloupci NULLy negeneruje).
+
+**2) Increment sloupec** (jen jeden)
+```
+│  Increment sloupec (číslo/název | Enter=beze změny | '-'=zrušit):
+```
+- Watermark sloupec pro delta load (`1` nebo `valid_from`).
+- `Enter` = beze změny, `-` = zrušit (NULL).
+
+**3) write_mode**
+```
+│  write_mode (full/increment/increment_scd2 | Enter=beze změny, teď 'full'):
+```
+- Jedna z povolených hodnot. Když jsi v kroku 2 vybral increment sloupec a objekt byl `full`, prompt rovnou nabídne `increment` jako default — stačí `Enter`.
+
+**Souhrn + potvrzení**
+```
+│  Souhrn: PK=entity_id, customer_code  increment_col=valid_from  write_mode=increment
+│  Zapsat do registru? [y/N]:
+```
+- `y` = zapíše, cokoli jiného = nic se nezmění.
+- Když jsi u všech tří dal jen `Enter`, objekt se přeskočí automaticky.
+
+Každá otázka jde přeskočit `Enter`em samostatně — klidně doplníš jen PK a increment
+necháš na jindy. Bez TTY (pipe, plánovaný task) se místo ptaní použije report režim
+(hotové `UPDATE` snippety), takže se běh nikdy nezasekne na čekání na vstup.
 
 **Co se kam zapíše:** vybrané PK sloupce → `ColumnDefinitions.custom_is_primary_key`
 (přežívá metadata re-runy), increment sloupec → `ObjectDefinitions.increment_col`,
@@ -305,59 +410,26 @@ Po pushi se vypíše URL:
 generátorů. `--git silver` při `--generators dbt_contract` (cílí jen bronze) skončí
 chybou — nemá smysl pullovat/pushovat repo, do kterého nikdo nezapisuje.
 
-#### Targety – přiřazené přímo ke generátoru
-
-Každý dbt generátor má fixní target přes class atribut `target`:
-
-| Generátor | `target` |
-|-----------|----------|
-| `DbtContractGenerator` | `bronze` |
-| `DbtModelGenerator` | `bronze` |
-| `DbtSourceGenerator` | `bronze` |
-| `DbtProjectGenerator` | `bronze` |
-| `DbtBronzeSelectorsGenerator` | `bronze` |
-| `DbtSilverModelGenerator` *(v budoucnu)* | `silver` |
-
-`BucketMappingGenerator` a `MetadataEnrichGenerator` zapisují do Fabric SQL DB,
-nemají `target` a `--git` se jich netýká.
-
-Framework si automaticky podle vybraných generátorů vytáhne potřebné targety
-a vyrobí pull/push per unique target. Žádný `--target` CLI flag.
-
-### CLI flagy
-
-| Flag | Povinný | Co dělá |
-|------|---------|---------|
-| `--source-id` / `--source-name` | Ano (alespoň jeden) | Identifikace zdroje v `def.SourceDefinitions` |
-| `--objects` | Ano (bez `--all-active`) | Seznam objektů čárkou (`Customer,Order`). |
-| `--database` | Ano (bez `--all-active`) | Název databáze na zdroji. S `--all-active` volitelný — pokud chybí, slouží jako wildcard. |
-| `--schema` | Ne (default `dbo`) | S `--all-active` volitelný a slouží jako wildcard, jinak default `dbo`. |
-| `--all-active` | Ne | Místo `--objects` vezmi všechny aktivní objekty (`active_flag=1`) z `def.ObjectDefinitions` v scope. Nelze kombinovat s `--objects` ani `--git`. Metadata generátory se přeskočí. |
-| `--generators` | Ne (default `metadata`) | Které generátory spustit. Target určuje sám generátor. |
-| `--no-interactive` | Ne | Enrich generátor se neptá — jen vypíše report s UPDATE snippety. Bez TTY (pipe, plánovaný task) platí automaticky. |
-| `--git [target,...]` | Ne (default vypnuto) | Aktivuje pull + push. Bez hodnoty = všechny targety generátorů. S hodnotou = jen vybrané. Bez flagu = jen lokální zápis. |
-| `--branch` | Ne | Vlastní jméno feature branch (jinak auto-gen `dbt-gen/{source}/{db}/{schema}/{date}`) |
-| `--commit-message` | Ne | Vlastní zpráva pro Git commit |
-
-### Dostupné generátory
-
-| Hodnota `--generators` | Co spustí |
-|---|---|
-| `metadata` (default) | ObjectGenerator + ColumnGenerator + MetadataEnrichGenerator |
-| `enrich` | MetadataEnrichGenerator (doplnění PK / increment / write_mode — prompt, s `--no-interactive` report) |
-| `dbt_contract` | DbtContractGenerator |
-| `dbt_model` | DbtModelGenerator |
-| `dbt_source` | DbtSourceGenerator |
-| `dbt_project` | DbtProjectGenerator |
-| `bucket_mapping` | BucketMappingGenerator (píše do `load.BucketMapping`) |
-| `dbt_selectors` | DbtBronzeSelectorsGenerator (generuje `selectors.yml` z BucketMapping) |
-| `all` | Všechno v pořadí (vč. bucket_mapping a dbt_selectors) |
-
 ---
 
-## Datový model (Fabric SQL DB, `def.*` schéma)
+## Datový model (Fabric SQL DB)
 
-Registr je **jediný zdroj pravdy** pro generátory i pro Fabric ingest. Přehled tabulek:
+Framework nedrží metadata v repu — žijí jako **řádky v tabulkách centrální Fabric SQL databáze**
+(`DB_Config`; endpoint je v `config/shared.py`). Jsou to tzv. **metadata tabulky**: neobsahují
+byznys data, ale *popis* zdrojů, objektů, sloupců a bucketů, podle kterého se řídí jak generování
+dbt artefaktů (forge), tak samotný ingest ve Fabricu.
+
+- **Schéma `def.*`** = definice / registr (zdroje, objekty, sloupce, buckety, lookup tabulky).
+- **Schéma `load.*`** = runtime vrstva (`load.BucketMapping` = co který bucket loaduje,
+  `load.f_*_plan` = plán loadů pro ingest, `load.LogLoad` = fronta běhů).
+
+Tabulky **nezakládá framework** — jejich DDL je provisionováno přímo ve Fabric SQL DB (mimo tento
+repo); framework do nich jen **čte a zapisuje řádky**. Řádky vznikají třemi cestami: **introspekcí**
+zdroje (`forge --generators metadata`), **ručně / přes `enrich`** (co introspekce nezjistí — PK u
+views, increment pravidlo), a **ručně** u lookup tabulek. Registr je pak **jediný zdroj pravdy**
+pro forge i pro Fabric ingest.
+
+Přehled tabulek:
 
 | Tabulka | K čemu | Kdo zapisuje | Kdo čte |
 |---|---|---|---|
@@ -941,7 +1013,7 @@ Fabric SQL, žádné Key Vault.
    resolvnutý scope, ať uživatel vidí, s čím pracuje). SQL zdroje běží na CLI jako dnes.
 
 3. **Bootstrap flow:**
-   ```bash
+   ```powershell
    forge --source-id <ID> --generators metadata                     # předregistrace (bez sloupců)
    forge --source-id <ID> --generators bucket_ensure,bucket_mapping # bucket + mapping
    #  → pusť ingest pipeline (DP_orchestration) → data v LH_Raw.<lakehouse_schema>
