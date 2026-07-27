@@ -62,7 +62,11 @@ class BucketEnsureGenerator(BaseGenerator):
 
             matches = load_matching_buckets(cursor, source_id, db_lc, sch_lc)
             if matches:
-                return {"status": "exists", "buckets": [m["bucket_code"] for m in matches]}
+                # bucket_code může být NULL (per-db/legacy buckety bez kódu) → fallback
+                # na label/id, ať ', '.join() v post_generate nepadne na None.
+                labels = [m["bucket_code"] or m["bucket_label"] or f"id={m['bucket_id']}"
+                          for m in matches]
+                return {"status": "exists", "buckets": labels}
 
             # Žádný explicit match → objekty by spadly jen do DEFAULT.
             if not self.allow_create:
