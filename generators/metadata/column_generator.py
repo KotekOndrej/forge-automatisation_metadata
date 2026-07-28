@@ -206,7 +206,7 @@ class ColumnGenerator(BaseMetadataGenerator):
                     cursor.execute("""
                         UPDATE [def].[ObjectDefinitions]
                         SET
-                            increment_col = ?,
+                            increment_col = CASE WHEN increment_col IS NULL THEN ? ELSE increment_col END,
                             write_mode    = CASE WHEN write_mode = 'full' THEN 'increment' ELSE write_mode END
                         WHERE object_id = ?
                     """, incremental_col, object_id)

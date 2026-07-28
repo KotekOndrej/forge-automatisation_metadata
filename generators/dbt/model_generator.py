@@ -2,7 +2,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 
 from generators.base import BaseDbtGenerator
-from utils.type_formatter import apply_type_mapping
+from utils.type_formatter import apply_type_mapping, is_empty
 
 TEMPLATES_DIR    = Path(__file__).parent.parent.parent / "templates"
 CUSTOM_SEPARATOR = "-- ═══ CUSTOM CODE — edit below this line ═══"
@@ -90,12 +90,8 @@ class DbtModelGenerator(BaseDbtGenerator):
             table_name    = obj_dict["target_table_name"]
             write_mode    = obj_dict.get("write_mode") or "full"
 
-            # dbt materializace ≠ ingest write_mode.
-            # 'view' objekty mají write_mode='increment' (kvůli ingestu), ale v dbt musí být
-            # materialized='table' (views nemají PK pro MERGE). Override pro template lookup.
-            # object_type je v def.ObjectDefinitions snake_case ('view' / 'base_table').
-            obj_type             = (obj_dict.get("object_type") or "").lower()
-            dbt_template_mode    = "full" if obj_type == "view" else write_mode
+            obj_type          = (obj_dict.get("object_type") or "").lower()
+            dbt_template_mode = write_mode
 
             if cols_df.empty or "default_is_primary_key" not in cols_df.columns:
                 print(f"  ⚠  {obj_name} nemá záznamy v ColumnDefinitions – spusť nejdřív metadata generátor.")
@@ -121,10 +117,11 @@ class DbtModelGenerator(BaseDbtGenerator):
             # přidán později, řádek nebyl re-genovaný), apply_type_mapping ho při emitu opraví.
             source_exprs = []
             for _, col in cols_df.iterrows():
-                raw_col    = col["default_column_name"]                  # co je v LH_Raw (lowercase)
-                effective  = col["custom_column_name"] or raw_col        # co jde do bronze
-                eff_type   = col["custom_data_type"] or col["default_data_type"]
-                base_type  = (eff_type or "").split("(", 1)[0].strip().lower()
+                raw_col   = col["default_column_name"]
+                effective = raw_col if is_empty(col["custom_column_name"]) else col["custom_column_name"]
+                _cdt      = col["custom_data_type"]
+                eff_type  = col["default_data_type"] if is_empty(_cdt) else _cdt
+                base_type = eff_type.split("(", 1)[0].strip().lower() if eff_type else ""
                 final_type = apply_type_mapping(eff_type, base_type, self.type_mappings) if eff_type else None
                 cast_to    = final_type if final_type and final_type.lower().startswith("varchar") else None
                 expr       = f"CAST([{raw_col}] AS {cast_to})" if cast_to else f"[{raw_col}]"
@@ -135,8 +132,16 @@ class DbtModelGenerator(BaseDbtGenerator):
 
             # PK sloupce → unique_key pro merge.
             # MUSÍ být list (i pro 1 sloupec), jinak dbt composite key rozbije ON klauzuli v MERGE.
-            pk_rows = cols_df[cols_df["default_is_primary_key"].astype(bool)]
-            pk_cols = [r["custom_column_name"] or r["default_column_name"] for _, r in pk_rows.iterrows()]
+            # Efektivní PK: custom_is_primary_key má přednost (nastavuje IncrementConfigGenerator),
+            # fallback na default_is_primary_key (nastavuje ColumnGenerator z on-prem DB).
+            def _effective_pk(row):
+                custom = row.get("custom_is_primary_key")
+                return bool(custom) if not is_empty(custom) else bool(row.get("default_is_primary_key"))
+            pk_rows = cols_df[cols_df.apply(_effective_pk, axis=1)]
+            pk_cols = [
+                r["default_column_name"] if is_empty(r["custom_column_name"]) else r["custom_column_name"]
+                for _, r in pk_rows.iterrows()
+            ]
             if write_mode == "increment":
                 # Ingest přináší jen aktuální záznamy (valid_to = '2999-12-31').
                 # Bronze nikdy neobsahuje historii → MERGE klíč = přirozený klíč
@@ -193,13 +198,9 @@ class DbtModelGenerator(BaseDbtGenerator):
             else:
                 materialization = "incremental" if info["dbt_mode"] in ("increment", "increment_scd2") else "table"
                 mode_glyph      = "↑" if materialization == "incremental" else "⊞"
-                # view override: write_mode='increment' v def, ale dbt mode='full' (table)
-                if info["obj_type"] == "view" and info["write_mode"] == "increment":
-                    note = " [view – ingest=increment, dbt=table]"
-                else:
-                    note = ""
-                custom_label = " [custom code zachován]" if info["custom_saved"] else ""
-                print(f"  ✓ {info['model_name']}  {mode_glyph} {materialization}{note}{custom_label}")
+                obj_note        = f" [{info['obj_type']}]" if info["obj_type"] != "base_table" else ""
+                custom_label    = " [custom code zachován]" if info["custom_saved"] else ""
+                print(f"  ✓ {info['model_name']}  {mode_glyph} {materialization}{obj_note}{custom_label}")
                 print(f"     → {info['path']}")
 
 

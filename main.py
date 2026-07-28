@@ -14,6 +14,7 @@ from generators.dbt.project_generator   import DbtProjectGenerator
 from generators.dbt.selectors_generator import DbtBronzeSelectorsGenerator
 from generators.bucket.mapping_generator import BucketMappingGenerator
 from generators.bucket.ensure_generator  import BucketEnsureGenerator
+from generators.metadata.increment_config_generator import IncrementConfigGenerator
 from fabric.active_objects             import load_active_object_groups
 
 
@@ -22,6 +23,7 @@ from fabric.active_objects             import load_active_object_groups
 # ============================================================
 GENERATOR_MAP = {
     "metadata":       ["ObjectGenerator", "ColumnGenerator"],
+    "increment_config": ["IncrementConfigGenerator"],
     "dbt_model":      ["DbtModelGenerator"],
     "dbt_contract":   ["DbtContractGenerator"],
     "dbt_source":     ["DbtSourceGenerator"],
@@ -48,6 +50,7 @@ AVAILABLE_GENERATORS = {
     "DbtBronzeSelectorsGenerator": DbtBronzeSelectorsGenerator,
     "BucketMappingGenerator":      BucketMappingGenerator,
     "BucketEnsureGenerator":       BucketEnsureGenerator,
+    "IncrementConfigGenerator":    IncrementConfigGenerator,
 }
 
 DBT_GENERATORS = {
@@ -335,6 +338,15 @@ for group_db, group_schema, group_objects in groups:
                 database_name = group_db,
                 schema_name   = group_schema,
                 allow_create  = not args.all_active,
+            )
+        elif name == "IncrementConfigGenerator":
+            # Interaktivní konfigurace write_mode, PK, increment_col a increment_definitions_id.
+            # Píše do def.ObjectDefinitions a def.ColumnDefinitions, žádný dbt target.
+            g = cls(
+                source_def    = source_def,
+                database_name = group_db,
+                schema_name   = group_schema,
+                object_list   = group_objects,
             )
         elif name == "BucketMappingGenerator":
             # Píše do Fabric SQL DB (load.BucketMapping), žádný dbt target, žádný output_path.
