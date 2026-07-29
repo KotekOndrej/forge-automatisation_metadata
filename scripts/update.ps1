@@ -42,21 +42,51 @@ Write-Host " Vetev: $branch  (upstream: $upstream)"
 Write-Host "============================================================"
 
 # --- fetch + hard reset na upstream -----------------------------
-Write-Host "[1/3] git fetch origin ..."
-& git -C $Root fetch origin
+# gc.auto=0: fetch jinak muze spustit auto-gc (repack), ktery na Windows
+# nedokaze smazat stary pack drzeny jinym procesem (Defender, jiny git)
+# a zablokuje se na interaktivnim 'Unlink of file ... failed. (y/n)'.
+# Uklid resi vlastni krok [4/4] nize, kde dotaz nemuze nastat.
+Write-Host "[1/4] git fetch origin ..."
+& git -C $Root -c gc.auto=0 fetch origin
 if ($LASTEXITCODE -ne 0) { throw "git fetch selhal (exit $LASTEXITCODE). Over git credentials k 'framework' originu." }
 
-Write-Host "[2/3] git reset --hard $upstream ..."
+Write-Host "[2/4] git reset --hard $upstream ..."
 & git -C $Root reset --hard "@{u}"
 if ($LASTEXITCODE -ne 0) { throw "git reset --hard selhal (exit $LASTEXITCODE)." }
 
 # --- zavislosti -------------------------------------------------
-Write-Host "[3/3] pip install -r requirements.txt ..."
+Write-Host "[3/4] pip install -r requirements.txt ..."
 if (-not (Test-Path $VenvPy)) {
     throw "venv nenalezen ($VenvPy). Spust nejdriv scripts\install.ps1."
 }
 & $VenvPy -m pip install -r $Reqs
 if ($LASTEXITCODE -ne 0) { throw "pip install selhal (exit $LASTEXITCODE)." }
+
+# --- uklid git objektu (best-effort, nikdy nefatalni) -----------
+#  - gc jde pres cmd s stdin z NUL: git pri neinteraktivnim stdin
+#    na 'Unlink ... (y/n)' automaticky odpovi 'n' misto cekani.
+#  - orphan pack-*.idx/.rev/.bitmap bez odpovidajiciho .pack jsou
+#    pozustatky po neuspesnem unlinku ('git count-objects -v' je hlasi
+#    jako garbage a fetch na ne warninguje) -> smazat, co jde.
+Write-Host "[4/4] uklid git objektu ..."
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    cmd /c "git -C ""$Root"" gc --auto --quiet <NUL" 2>&1 | Out-Null
+
+    $packDir = Join-Path $Root ".git\objects\pack"
+    Get-ChildItem -Path $packDir -Filter "pack-*" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in ".idx", ".rev", ".bitmap" } |
+        Where-Object { -not (Test-Path ([IO.Path]::ChangeExtension($_.FullName, ".pack"))) } |
+        ForEach-Object {
+            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path $_.FullName)) { Write-Host "      smazan orphan $($_.Name)" }
+        }
+} catch {
+    Write-Host "      uklid preskocen: $($_.Exception.Message)" -ForegroundColor DarkYellow
+}
+$ErrorActionPreference = $prevEap
+$global:LASTEXITCODE = 0
 
 $sha = (& git -C $Root rev-parse --short HEAD).Trim()
 Write-Host ""
