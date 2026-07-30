@@ -2,8 +2,9 @@ import argparse
 import sys
 from datetime import date
 
-from fabric.source_definition import load_source_definition, load_type_mappings, get_credentials, is_lakehouse
+from fabric.source_definition import load_source_definition, load_type_mappings, get_credentials, is_lakehouse, is_adls
 from connectors import get_connector, LakehouseRawConnector
+from connectors.adls import AdlsConnector
 from config import get_target_config
 from generators.metadata.object_generator import ObjectGenerator
 from generators.metadata.column_generator import ColumnGenerator
@@ -189,9 +190,12 @@ is_lowercase  = bool(source_def["is_lowercase"])
 type_mappings = load_type_mappings(source_def["source_type_id"])
 credentials   = get_credentials(source_def)
 lakehouse     = is_lakehouse(source_def)
-connector     = LakehouseRawConnector() if lakehouse else get_connector(source_type)
+adls          = is_adls(source_def)
+connector     = (AdlsConnector()          if adls
+                 else LakehouseRawConnector() if lakehouse
+                 else get_connector(source_type))
 
-# Scope (database/schema/objekty): SQL bere z CLI, API/Lakehouse z connection_json.
+# Scope (database/schema/objekty): SQL a ADLS berou z CLI, API/Lakehouse z connection_json.
 if lakehouse:
     if args.all_active:
         parser.error("--all-active není podporováno pro API/Lakehouse zdroje "
@@ -206,6 +210,20 @@ if lakehouse:
         parser.error("API/Lakehouse zdroj nemá v connection_json vyplněné 'endpoints'.")
     if not database_name or not schema_name:
         parser.error("API/Lakehouse zdroj potřebuje v connection_json 'lakehouse_database' a 'lakehouse_schema'.")
+elif adls:
+    # ADLS2 (SAP S4/Datasphere): scope z CLI, metadata-driven jako DW/API —
+    # --database = SAP systém (qs4), --schema = klient (c_300), --objects = zdrojové
+    # 3LT_ názvy. Složka/schéma vypadnou genericky (s4/qs4/c_300, s4_qs4_c_300);
+    # ADLS blob root '{system}_{client}' (qs4_300) skládá konektor. connection_json
+    # drží jen připojení (public), SPN přes key_vault_secrets_json.
+    if args.all_active:
+        parser.error("--all-active není podporováno pro ADLS zdroje.")
+    if not database_name:
+        parser.error("--database je povinný pro ADLS zdroj (SAP systém, např. qs4).")
+    if not schema_name:
+        parser.error("--schema je povinný pro ADLS zdroj (klient, např. c_300).")
+    if not object_list:
+        parser.error("--objects je povinný pro ADLS zdroj (např. 3LT_BUSINESS_PARTNER).")
 else:
     # Klasický SQL režim: teď vynutit požadavky (odložené z fáze parsování argů).
     if not args.all_active:

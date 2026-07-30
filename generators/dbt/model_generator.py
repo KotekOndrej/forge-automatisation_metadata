@@ -1,9 +1,9 @@
 from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 
-from generators.base import BaseDbtGenerator, effective_is_primary_key
+from generators.base import BaseDbtGenerator, effective_is_primary_key, raw_source_table_name
+from fabric.source_definition import is_adls
 from utils.naming import bronze_model_name, staging_bronze_dir
-from utils.type_formatter import apply_type_mapping
 
 TEMPLATES_DIR    = Path(__file__).parent.parent.parent / "templates"
 CUSTOM_SEPARATOR = "-- ═══ CUSTOM CODE — edit below this line ═══"
@@ -87,9 +87,9 @@ class DbtModelGenerator(BaseDbtGenerator):
             model_name    = bronze_model_name(obj_dict["target_table_name"], db, schema)
             target_schema = obj_dict["target_schema_name"]
             source_name   = f"lh_raw_{target_schema}"
-            # target_table_name (lowercased) – sedí na Lakehouse tabulku v LH_Raw.
-            # source_table_name nese původní case ze zdrojové DB a může se s LH rozcházet.
-            table_name    = obj_dict["target_table_name"]
+            adls          = is_adls(self.source_def)
+            # LH_Raw tabulka, ze které model čte: ADLS = raw 3LT_ (as-on-source), jinak target.
+            table_name    = raw_source_table_name(obj_dict, adls)
             write_mode    = obj_dict.get("write_mode") or "full"
             obj_type      = (obj_dict.get("object_type") or "").lower()   # jen pro report
 
@@ -155,23 +155,19 @@ class DbtModelGenerator(BaseDbtGenerator):
             # data would be truncated"). Řešení: explicit CAST v SELECT. Pro non-string typy
             # CAST není potřeba.
             #
-            # Cílový typ pro CAST se zjišťuje dynamicky z def.DataTypeMapping přes apply_type_mapping
-            # (self.type_mappings) — tj. char→varchar atd. řídí mapping tabulka, ne hard-coded logika
-            # v generátoru. Pokud má řádek v def.ColumnDefinitions ještě starý char(21) (mapping
-            # přidán později, řádek nebyl re-genovaný), apply_type_mapping ho při emitu opraví.
-            source_exprs = []
-            for _, col in cols_df.iterrows():
-                raw_col    = col["default_column_name"]                  # co je v LH_Raw (lowercase)
-                effective  = col["custom_column_name"] or raw_col        # co jde do bronze
-                eff_type   = col["custom_data_type"] or col["default_data_type"]
-                base_type  = (eff_type or "").split("(", 1)[0].strip().lower()
-                final_type = apply_type_mapping(eff_type, base_type, self.type_mappings) if eff_type else None
-                cast_to    = final_type if final_type and final_type.lower().startswith("varchar") else None
-                expr       = f"CAST([{raw_col}] AS {cast_to})" if cast_to else f"[{raw_col}]"
-                source_exprs.append(f"{expr} AS {effective}")
+            # Cílový typ = effective bronze typ (COALESCE custom_data_type, default_data_type).
+            # default_data_type UŽ JE přemapovaný (apply_type_mapping běží v ColumnGeneratoru),
+            # takže ho tady NEmapujeme znovu — u zdrojů s multiplikátorem délky (SAP HANA) by
+            # druhá aplikace délku vynásobila podruhé (varchar(40) → varchar(160)/varchar(4)) a
+            # rozešla se s contractem, který používá týž effective typ. Zastaralý default_data_type
+            # (mapping přidán později) se opraví re-runem metadat (update mód), ne emit-time záplatou.
             # log_pipeline_id se NEpřidává v generátoru — patří do per-source šablony
             # (universal pattern pro LH_Raw, ale lokální v load logice té šablony).
-            source_columns = (",\n" + _COL_INDENT).join(source_exprs)
+            parts          = build_column_parts(cols_df, adls, indent=_COL_INDENT)
+            if adls and not parts["pk_columns"]:
+                print(f"  ⚠  {obj_name}: ADLS objekt bez efektivního PK → bronze model bez dedup "
+                      f"(jen filtr delete). Zkontroluj PK v ColumnDefinitions.")
+            source_columns = parts["source_columns"]
 
             # Efektivní PK sloupce → unique_key pro merge.
             # MUSÍ být list (i pro 1 sloupec), jinak dbt composite key rozbije ON klauzuli v MERGE.
@@ -189,6 +185,8 @@ class DbtModelGenerator(BaseDbtGenerator):
                 write_mode     = write_mode,
                 unique_key     = unique_key,
                 source_columns = source_columns,
+                pk_columns     = parts["pk_columns"],
+                output_columns = parts["output_columns"],
                 obj            = obj_dict,          # forward-compat: bucket_by, partition_by, cluster_by, …
             )
             content, custom_preserved = _merge_with_existing(rendered_full, output_file)
@@ -285,3 +283,36 @@ def _merge_with_existing(rendered: str, output_file: Path) -> tuple[str, bool]:
             custom_preserved = True
 
     return auto_section + CUSTOM_SEPARATOR + custom_code, custom_preserved
+
+
+def build_column_parts(cols_df, is_adls, indent="        "):
+    """
+    Z cols_df sestaví části pro dbt model šablonu:
+      - source_columns: CAST([raw] AS typ) AS snake  (raw = PascalCase source_column_name
+        pro ADLS, jinak snake default_column_name). CAST jen pro varchar; ostatní projdou.
+      - pk_columns:     snake názvy efektivních PK, čárkou (PARTITION BY).
+      - output_columns: snake názvy všech sloupců + log_pipeline_id (finální projekce).
+    """
+    source_exprs, pk_cols, out_cols = [], [], []
+    for _, col in cols_df.iterrows():
+        raw_col   = col["source_column_name"] if is_adls else col["default_column_name"]
+        effective = col["custom_column_name"] or col["default_column_name"]
+        eff_type  = col["custom_data_type"] or col["default_data_type"]
+        cast_to   = eff_type if eff_type and eff_type.lower().startswith("varchar") else None
+        expr      = f"CAST([{raw_col}] AS {cast_to})" if cast_to else f"[{raw_col}]"
+        source_exprs.append(f"{expr} AS {effective}")
+        out_cols.append(effective)
+        # pk_columns tady = UNADJUSTED efektivní PK (bez write_mode/SCD2 stripping) –
+        # správné pro full-load PARTITION BY. Increment/SCD2 šablony MUSÍ použít
+        # write_mode-upravený klíč z generate() (pk_cols/unique_key), ne tento.
+        if effective_is_primary_key(col.get("custom_is_primary_key"),
+                                    col.get("default_is_primary_key")):
+            pk_cols.append(effective)
+    # Předpoklad: log_pipeline_id NENÍ v cols_df (audit sloupec přidaný Load vrstvou,
+    # nikdy v ColumnDefinitions). Pokud by se to změnilo, sloupec se vyemituje 2x.
+    out_cols.append("log_pipeline_id")
+    return {
+        "source_columns": (",\n" + indent).join(source_exprs),
+        "pk_columns":     ", ".join(pk_cols),
+        "output_columns": (",\n" + indent).join(out_cols),
+    }

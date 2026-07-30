@@ -46,3 +46,14 @@ class BaseConnector(ABC):
         aby je ObjectGenerator založil a bucket/ingest mohl běžet.
         """
         return self.run_query(conn_str, self.get_object_query(schema, objects, is_lowercase))
+
+    def fetch_columns(self, credentials: dict, database_name: str, schema: str,
+                      objects: list, is_lowercase: bool) -> pd.DataFrame:
+        """
+        Vrátí DataFrame sloupců s 12 aliasy (viz get_column_query / sqlserver.py).
+        Default = SQL cesta: build_connection_string + get_column_query + run_query.
+        Non-SQL konektory (ADLS – metadata z JSON) tuto metodu přepíšou; ColumnGenerator
+        volá jen ji a neřeší, jestli za tím je SQL dotaz nebo blob.
+        """
+        conn_str = self.build_connection_string(credentials, database_name)
+        return self.run_query(conn_str, self.get_column_query(schema, objects, is_lowercase))

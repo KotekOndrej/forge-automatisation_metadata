@@ -1,8 +1,8 @@
 import yaml
 from pathlib import Path
 
-from generators.base import BaseDbtGenerator
-from fabric.source_definition import resolve_target_schema
+from generators.base import BaseDbtGenerator, raw_source_table_name
+from fabric.source_definition import resolve_target_schema, is_adls
 from utils.naming import staging_bronze_dir
 
 
@@ -45,7 +45,7 @@ class DbtSourceGenerator(BaseDbtGenerator):
                 results[obj_name] = {"status": "skipped", "reason": msg}
                 continue
 
-            table_names.append(obj_dict["target_table_name"])
+            table_names.append(raw_source_table_name(obj_dict, is_adls(self.source_def)))
 
         if not table_names:
             return results

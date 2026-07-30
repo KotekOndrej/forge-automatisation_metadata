@@ -18,3 +18,10 @@ config/local.py
 
 # Claude Code
 .claude
+
+# Pracovní artefakty AI workflow – nepatří do sdíleného repa.
+.superpowers/
+/docs/superpowers/
+
+# Fabric notebooky se verzují v repu `fabric-dwh-framework`, ne zde.
+notebooks/

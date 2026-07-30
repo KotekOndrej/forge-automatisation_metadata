@@ -2,6 +2,8 @@ import pandas as pd
 from config import INCREMENTAL_COLUMN_CANDIDATES
 from generators.base import BaseMetadataGenerator, effective_is_primary_key
 from fabric.connection import get_fabric_connection
+from fabric.source_definition import is_adls
+from utils.naming import pascal_to_snake
 from utils.type_formatter import (
     normalize_name, normalize_object_type, format_data_type, apply_type_mapping, is_empty
 )
@@ -34,11 +36,17 @@ class ColumnGenerator(BaseMetadataGenerator):
     def __init__(self, *args, df_objects: pd.DataFrame = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.df_objects = df_objects
+        # ADLS/S4: názvy sloupců přijdou z Datasphere JSON v PascalCase → default_column_name
+        # (fyzický LH_Raw/Bronze název) se dělá snake_case. SQL zdroje jedou normalize_name.
+        self._is_adls   = is_adls(self.source_def)
 
     def generate(self) -> dict:
-        conn_str   = self.connector.build_connection_string(self.credentials, self.database_name)
-        query      = self.connector.get_column_query(self.schema_name, self.object_list, self.is_lowercase)
-        df_columns = self.connector.run_query(conn_str, query)
+        # fetch_columns = jednotné rozhraní: SQL konektory jedou default (build+query+run),
+        # ADLS konektor ho přepisuje (čte sloupce z JSON metadat). Generátor neřeší jak.
+        df_columns = self.connector.fetch_columns(
+            self.credentials, self.database_name, self.schema_name,
+            self.object_list, self.is_lowercase,
+        )
 
         # Předregistrace (API/Lakehouse): data ještě nenalodovaná → INFO_SCHEMA.COLUMNS
         # nevrátí nic. Sloupce se doplní až po ingestu (re-run metadata). Skip bez chyby,
@@ -327,7 +335,8 @@ class ColumnGenerator(BaseMetadataGenerator):
             axis=1,
         )
         df["default_data_type"] = df.apply(
-            lambda r: apply_type_mapping(r["formatted_data_type"], r["data_type"], self.type_mappings),
+            lambda r: apply_type_mapping(r["formatted_data_type"], r["data_type"],
+                                         self.type_mappings, r.get("max_length")),
             axis=1,
         )
         return df
@@ -337,7 +346,8 @@ class ColumnGenerator(BaseMetadataGenerator):
             "source_data_type":    col["data_type"],
             "formatted_data_type": col["formatted_data_type"],
             "default_data_type":   col["default_data_type"],
-            "default_column_name": normalize_name(col["column_name"], self.is_lowercase),
+            "default_column_name": (pascal_to_snake(col["column_name"]) if self._is_adls
+                                    else normalize_name(col["column_name"], self.is_lowercase)),
             "ordinal_position":    int(col["ordinal_position"]),
             "max_length":          None if is_empty(col.get("max_length"))        else int(col["max_length"]),
             "precision":           None if is_empty(col.get("precision"))         else int(col["precision"]),

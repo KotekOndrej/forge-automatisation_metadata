@@ -207,3 +207,11 @@ class BaseDbtGenerator(BaseGenerator):
         cols_df     = pd.DataFrame([dict(zip(col_columns, r)) for r in col_rows])
 
         return obj_dict, cols_df
+
+
+def raw_source_table_name(obj_dict: dict, is_adls: bool) -> str:
+    """
+    Fyzická tabulka v LH_Raw, ze které dbt model/source čte.
+    ADLS/S4: as-on-source (source_table_name, 3LT_…). Jinak target == source.
+    """
+    return obj_dict["source_table_name"] if is_adls else obj_dict["target_table_name"]

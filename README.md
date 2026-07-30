@@ -433,6 +433,7 @@ Přehled tabulek:
 
 | Tabulka | K čemu | Kdo zapisuje | Kdo čte |
 |---|---|---|---|
+| `def.SourceType` | lookup typů zdrojů (řídí konektor + mapování typů) | ručně | forge |
 | `def.SourceDefinitions` | registr zdrojových systémů | ručně | forge, ingest |
 | `def.ObjectDefinitions` | objekty (tabulky/views), write_mode, increment_col | forge + ručně/enrich | forge, ingest |
 | `def.ColumnDefinitions` | sloupce, typy, PK | forge + ručně/enrich | forge, ingest |
@@ -442,17 +443,46 @@ Přehled tabulek:
 | `def.BucketInfo` | registr bucketů (jednotka exekuce) | ručně | forge, ingest |
 | `load.BucketMapping` | mapping objekt ↔ bucket (M:N) | forge | ingest, forge (selectors) |
 
+### `def.SourceType`
+
+Lookup typů zdrojů. `source_type_id` řídí dvě věci: výběr **konektoru**
+(`connectors/__init__.py` → `CONNECTOR_MAP` podle `source_type_name`) a sadu
+řádků v [`def.DataTypeMapping`](#defdatatypemapping). `load_source_definition`
+dělá INNER JOIN na `SourceType`, takže `SourceDefinitions.source_type_id`
+**nesmí být NULL**.
+
+| `source_type_id` | `source_type_name` | Co to je |
+|---|---|---|
+| 1 | `sqlserver` | On-prem MS SQL Server (i K2 – sdílí engine). |
+| 2 | `lakehouse` | Fabric Lakehouse (`LH_Raw`) – API/REST_API zdroje, introspekce přes SQL analytics endpoint. |
+| 3 | `sap_hana` | SAP S/4HANA – metadata z Datasphere (parquet + JSON sidecar), v budoucnu i ODBC. Sdílí jeden typ pro obě cesty (rozlišuje `format_type` + konektor). |
+
+Přidání nového typu = řádek zde + konektor v `CONNECTOR_MAP` + řádky v
+`def.DataTypeMapping` (viz [Rozšíření frameworku](#rozšíření-frameworku)).
+
 ### `def.SourceDefinitions`
 
 Registr zdrojových systémů.
 
 | Sloupec | Co obsahuje |
 |---------|-------------|
-| `connection_json` | **Non-secret metadata** – `{"server":"...","port":1433,"auth_type":"sql"}`. **NIKDY heslo.** |
-| `key_vault_secrets_json` | Mapping `{field: secret_name}` – kam v KV najít UN a heslo. Např. `{"username":"dwh-prod-db-user-name","password":"dwh-prod-db-user-password"}` |
+| `format_type` | **Routing token** – řídí, který konektor se použije a odkud se bere scope. `SQL`/NULL = on-prem DB, `ADLS2` = blob storage, cokoli jiného (`REST_API`, `File`) = Fabric Lakehouse. Viz tabulka níže. |
+| `connection_json` | **Non-secret metadata** – tvar se liší podle `format_type` (viz níže). **NIKDY heslo.** |
+| `key_vault_secrets_json` | Mapping `{field: secret_name}` – kam v KV najít credentials. Např. `{"username":"dwh-prod-db-user-name","password":"dwh-prod-db-user-password"}` |
 | `key_vault_url` | Volitelný override centrálního KV (NULL = default z `config/shared.py`) |
 
 Pro `auth_type='windows'` (Trusted Connection) se `key_vault_secrets_json` nevyplňuje.
+
+#### `format_type` → konektor, scope, tvar `connection_json`
+
+| `format_type` | Konektor | Odkud scope (db/schema/objekty) | `connection_json` |
+|---|---|---|---|
+| `SQL` / NULL | `SqlServerConnector` (dle `source_type_name`) | CLI `--database` / `--schema` / `--objects`, nebo `--all-active` | `{"server","port","auth_type"}` |
+| `ADLS2` | `AdlsConnector` | CLI – **všechny tři povinné**, `--all-active` nepodporováno | `{"metadata_format","storage_account","container","folders"?,"metadata_filename"?}` |
+| cokoli jiného (`REST_API`, `File`) | `LakehouseRawConnector` | `connection_json` (`lakehouse_database`/`lakehouse_schema`/`endpoints`) | `{"sql_endpoint","lakehouse_database","lakehouse_schema","endpoints"}` |
+
+Rozhodují funkce `is_adls()` a `is_lakehouse()` ve `fabric/source_definition.py`.
+`ADLS2` **není** lakehouse — čte se z blob storage, ne ze SQL endpointu.
 
 ### `def.ObjectDefinitions`
 
@@ -566,7 +596,34 @@ Plní se ručně; framework generátory ji zatím nespravují (enrich plní jen
 
 ### `def.DataTypeMapping`
 
-Mapování datových typů per SourceType.
+Mapování zdrojových datových typů na cílové, **per `source_type_id` a cílovou
+vrstvu**. `ColumnGenerator` ho aplikuje přes `apply_type_mapping` a výsledek
+ukládá do `ColumnDefinitions.default_data_type` (viz [`def.ColumnDefinitions`](#defcolumndefinitions)).
+Řádky se mezi typy zdrojů nesdílejí — nový `source_type_id` = nové řádky.
+
+| Sloupec | Kdo plní | Popis |
+|---|---|---|
+| `source_type_id` | ručně | FK na [`def.SourceType`](#defsourcetype). S `target_layer` součást unikátního klíče. |
+| `source_data_type` | ručně | zdrojový typ (lowercase, např. `nvarchar`, `decimal`). |
+| `target_data_type` | ručně | cílový typ. Buď holý (`varchar` → doplní se délka/přesnost), nebo **full override** se závorkou (`varchar(8000)`, `datetime2(6)`) — pak se vrací beze změny. |
+| `use_precision` | ručně | `1` = zachovat délku/přesnost ze zdroje (`nvarchar(250)` → `varchar(250)`); `0` = jen cílový typ bez přesnosti (`int(10,0)` → `bigint`). |
+| `target_layer` | ručně | Cílová vrstva: `bronze` (Fabric Warehouse, T-SQL — čte forge) nebo `raw` (Fabric Lakehouse, Spark/Delta typy — referenční pro ingest/notebook, forge nečte). Default `bronze`. Součást unikátního klíče `(source_type_id, source_data_type, target_layer)`. |
+| `length_multiplier` | ručně | Násobič délky pro transformaci jednotek. `NULL`/`1` = beze změny. Např. HANA `NVARCHAR(n)` (znaky) → Fabric `VARCHAR(n)` (byty) potřebuje `4` (UTF-8 worst case). |
+| `length_offset` | ručně | Přičte se po vynásobení. `NULL`/`0` = nic. Např. hex expanze `VARBINARY(n)` → `VARCHAR(2n+4)` má offset `4`. |
+| `max_length_cap` | ručně | Horní strop výsledné délky. `NULL` = bez stropu. Fabric row-store `VARCHAR` má strop `8000`. |
+| `default_length` | ručně | Délka použitá, když zdroj délku neuvádí. `NULL` = žádná. |
+
+Vzorec délky (aplikuje `apply_type_mapping`, jen když je `target_data_type` holý
+a `use_precision=1`): `n = MIN(length * length_multiplier + length_offset, max_length_cap)`;
+chybí-li délka na zdroji, použije se `default_length`. Sloupce `length_*` /
+`*_length` jsou `NULL` u typů beze změny jednotek (existující SQL Server mapování
+je nevyplňuje → chování se pro ně nemění).
+
+> Historická poznámka: sloupce `target_layer`, `length_multiplier`,
+> `length_offset`, `max_length_cap`, `default_length` byly doplněny jednorázovým
+> DDL (v DB_Config aplikováno) kvůli podpoře SAP S4/HANA (transformace jednotek
+> délky + oddělení bronze/raw mapování). Unikátní klíč byl rozšířen z
+> `(source_type_id, source_data_type)` na `(source_type_id, source_data_type, target_layer)`.
 
 ### `def.ObjectType`
 
@@ -838,7 +895,7 @@ ruční doplnění přes `enrich` generátor). Nový mode = jen nová šablona, 
 Non-full mode vyžaduje efektivní PK — bez něj model generátor objekt downgraduje na `full`
 šablonu s warningem (MERGE bez `unique_key` nejde).
 
-Příklady: `dbt_model_3_full.sql.j2`, `dbt_model_3_increment.sql.j2`, `dbt_model_5_full.sql.j2` (Nielsen), `dbt_model_7_increment.sql.j2` (S4HANA).
+Příklady: `dbt_model_3_full.sql.j2`, `dbt_model_3_increment.sql.j2`, `dbt_model_5_full.sql.j2` (Nielsen), `dbt_model_7_full.sql.j2` (S4HANA).
 
 **Žádný fallback** – chybějící šablona = `FileNotFoundError`. Každý zdroj a mode musí mít svůj soubor.
 
@@ -858,10 +915,12 @@ Contract šablona (`dbt_contract.yml.j2`) tohle nepotřebuje – renderuje se kl
 | Proměnná | Obsah |
 |----------|-------|
 | `source_name` | `lh_raw_{target_schema}` (zdroj v dbt) |
-| `table_name` | `target_table_name` z metadata registru (standardně už lowercase, sedí na LH_Raw) |
+| `table_name` | Fyzická tabulka v LH_Raw. SQL/Lakehouse zdroje: `target_table_name` (lowercase, target == source). **ADLS2 zdroje: `source_table_name`** — LH_Raw je as-on-source (`3LT_…`), přejmenování na bronze název dělá až model. Řídí `generators.base.raw_source_table_name`. |
 | `write_mode` | hodnota z `config.shared.WRITE_MODES` (`full` / `increment` / `increment_scd2`) |
 | `unique_key` | List efektivních PK sloupců pro merge, např. `['id', 'version']` (jen u non-full modů; bez efektivního PK se objekt downgraduje na `full`) |
-| `source_columns` | Hotový SELECT seznam s aliasy (custom > default) |
+| `source_columns` | Hotový SELECT seznam s aliasy (custom > default). Pro ADLS2 čte `[PascalCase]` a aliasuje na snake_case. |
+| `pk_columns` | Efektivní PK jako čárkou oddělený string pro `PARTITION BY` (dedup ve `full` šabloně). Prázdný string = objekt nemá PK. **Není** upravený podle `write_mode` — increment/SCD2 šablony musí použít `unique_key`. |
+| `output_columns` | Všechny efektivní názvy sloupců + `log_pipeline_id`, pro finální projekci za dedup CTE. |
 | `obj` | Celý `obj_dict` z `def.ObjectDefinitions` – forward-compat pro `bucket_by`, `partition_by`, `cluster_by`, … |
 
 ### Auto-generated × custom code separator
@@ -917,9 +976,10 @@ framework/
 │   └── active_objects.py          # Helper pro --all-active (čte def.ObjectDefinitions)
 │
 ├── connectors/
-│   ├── base.py                    # Abstraktní BaseConnector
+│   ├── base.py                    # Abstraktní BaseConnector (+ default fetch_columns = SQL cesta)
 │   ├── sqlserver.py               # SQL Server implementace
-│   └── lakehouse_raw.py           # Fabric Lakehouse (API/REST_API zdroje, AAD token)
+│   ├── lakehouse_raw.py           # Fabric Lakehouse (API/REST_API zdroje, AAD token)
+│   └── adls.py                    # ADLS2 blob storage (SPN) + format handlery (datasphere_json)
 │
 ├── generators/
 │   ├── base.py                    # Lifecycle + sdílené čtení metadat + effective_is_primary_key
@@ -929,13 +989,36 @@ framework/
 │
 ├── templates/                     # Jinja2 šablony pro dbt
 │
+├── tests/                         # Offline testy (bez DB/sítě) – viz níže
+│
 ├── git/
 │   └── devops_client.py           # Git pull/commit/push proti Azure DevOps
 │
 └── utils/
-    ├── naming.py                  # Bronze naming konvence (model, target schema, cesty)
+    ├── naming.py                  # Bronze naming konvence (model, target schema, cesty) + S4 naming
     └── type_formatter.py
 ```
+
+### Testy
+
+`tests/` obsahuje **offline** testy čisté logiky (naming, type mapping, skládání
+sloupců pro model, render šablony). Nesahají na DB, KV ani ADLS — nepotřebují
+`az login`. Každý soubor je samostatně spustitelný skript (žádný pytest):
+
+```powershell
+# dev clone
+.venv\Scripts\python.exe tests\test_naming.py
+.venv\Scripts\python.exe tests\test_type_formatter.py
+.venv\Scripts\python.exe tests\test_model_columns.py
+.venv\Scripts\python.exe tests\test_dbt_model_7_template.py
+
+# všechny naráz
+Get-ChildItem tests -Filter test_*.py | ForEach-Object { .venv\Scripts\python.exe $_.FullName }
+```
+
+Každý soubor vypíše `PASS`/`FAIL` po testech a skončí nenulovým exit codem, když
+něco spadne. Připojení k Fabricu / ADLS se ověřuje smoke testem konektoru
+(`.venv\Scripts\python.exe -m connectors.adls`), ne v `tests/`.
 
 ### Registrace nového on-prem zdroje
 
@@ -1026,6 +1109,82 @@ Fabric SQL, žádné Key Vault.
    `def.ObjectDefinitions.object_type` má NOT NULL constraint – viz `PREREGISTERED_OBJECT_TYPE`
    v `object_generator.py`). Re-run po ingestu ho přepíše na `base_table`/`view`.
 
+### Registrace ADLS2 zdroje (SAP S4 / Datasphere)
+
+Zdroje, kde struktura **není v žádné DB**, ale v souborech na Azure Data Lake
+Storage Gen2. SAP Datasphere exportuje S/4HANA tabulky jako parquet + JSON sidecar
+(`.sap.partfile.metadata`), který nese sloupce, HANA typy a PK. Forge se připojí
+na blob storage, sidecar naparsuje a zapíše z něj `def.ObjectDefinitions` /
+`def.ColumnDefinitions` — stejně, jako by šlo o `INFORMATION_SCHEMA`.
+
+1. **Přidej SPN secrets do KV** (`prd-fabric-kfqj-kv-1`) — service principal
+   s rolí **Storage Blob Data Reader** (nebo Contributor) na storage accountu.
+   SPN místo `az login`, protože celý tým má KV přístup, ale ne nutně Storage RBAC.
+
+2. **Vlož řádek do `def.SourceDefinitions`** s `format_type='ADLS2'` a platným
+   `source_type_id` (dnes `3` = `sap_hana`):
+   ```json
+   {
+     "metadata_format":   "datasphere_json",
+     "storage_account":   "prdfabrickfqjynest01",
+     "container":         "sap",
+     "folders":           ["fact_tables", "code_lists"],
+     "metadata_filename": ".sap.partfile.metadata"
+   }
+   ```
+   a `key_vault_secrets_json` se SPN mappingem:
+   ```json
+   {
+     "tenant_id":     "tenant-id",
+     "client_id":     "storage-account-spn-object-id",
+     "client_secret": "storage-account-spn-secret"
+   }
+   ```
+   `metadata_format` vybírá **format handler** v `connectors/adls.py` (co je ve
+   složkách a jak se to parsuje). Jiný ADLS zdroj = nový handler v `_FORMATS`,
+   beze změny připojení. `folders` a `metadata_filename` mají defaulty.
+
+3. **Scope je z CLI a všechny tři části jsou povinné** (`--all-active` není
+   podporováno). Mapování je metadata-driven, žádné S4 special-casing:
+
+   | CLI flag | Význam u ADLS | Příklad |
+   |---|---|---|
+   | `--database` | SAP systém | `qs4` |
+   | `--schema` | klient | `c_300` |
+   | `--objects` | zdrojové názvy tabulek, **case-sensitive** (blob cesty se nelowercasují) | `3LT_BILLING_DOCUMENT_HEADER` |
+
+   Z toho vypadne genericky `target_schema = s4_qs4_c_300` (`{short}_{db}_{schema}`).
+   ADLS blob root skládá konektor jako `{database}_{client}` = `qs4_300`
+   (`sap/qs4_300/fact_tables/3LT_.../`).
+
+4. **Raw ≠ Bronze název.** Jediné S4 specifikum v naming je název tabulky:
+   `ObjectGenerator` uloží `source_table_name` = původní `3LT_…` (co ingest zapíše
+   do LH_Raw) a `target_table_name` = bronze název bez Datasphere prefixu
+   (`billing_document_header`, u `code_lists` navíc `_c`). Prefix k uříznutí je
+   `S4_DEFAULT_PREFIX_PATTERN` v `utils/naming.py`, přebitelný přes
+   `connection_json.source_prefix_pattern`. Sloupce jdou PascalCase → snake_case
+   (`pascal_to_snake`), originál drží `source_column_name`.
+
+5. **Běh:**
+   ```powershell
+   forge --source-name S4 --database qs4 --schema c_300 `
+         --objects 3LT_BILLING_DOCUMENT_HEADER --generators metadata
+   forge --source-name S4 --database qs4 --schema c_300 `
+         --objects 3LT_BILLING_DOCUMENT_HEADER `
+         --generators dbt_model,dbt_contract,dbt_source
+   ```
+
+6. **Délky typů se transformují.** HANA `NVARCHAR(n)` je v znacích, Fabric
+   `VARCHAR(n)` v bytech — proto mají `sap_hana` řádky v `def.DataTypeMapping`
+   vyplněné `length_multiplier` / `length_offset` / `max_length_cap`
+   (viz [`def.DataTypeMapping`](#defdatatypemapping)). Mapování se aplikuje
+   **jednou**, v `ColumnGeneratoru`; model generátor už přemapovaný
+   `default_data_type` znovu nemapuje.
+
+7. **Ingest do LH_Raw není součástí Forge.** Data z ADLS2 do `LH_Raw` lodí
+   samostatný Fabric notebook (repo `fabric-dwh-framework`), řízený stejným
+   registrem. Forge z něj jen čte přes dbt `source()`.
+
 ### Přidání nového dbt targetu (např. silver)
 
 1. V `config/shared.py` přidej do `DBT_TARGETS`:
@@ -1057,7 +1216,7 @@ Fabric SQL, žádné Key Vault.
 
 - **`log_pipeline_id` (bigint)** je natvrdo v každé model šabloně a contract ho deklaruje. Ingest pipeline pro nový zdroj **musí** ten sloupec do LH_Raw přidávat, jinak model padá na `Invalid column name`.
 - **`is_lowercase`** v `def.SourceDefinitions` musí odpovídat tomu, jak ingest sloupce v LH_Raw pojmenovává (mixed case vs lowercase). Nesoulad = `Invalid column name` v SELECTu.
-- **`def.DataTypeMapping` je per `source_type_id`** — řádky se mezi typy zdrojů nesdílejí. Nový `source_type_id` = nové řádky (jinak `apply_type_mapping` nic nepřemapuje).
+- **`def.DataTypeMapping` je per `source_type_id` a `target_layer`** — řádky se mezi typy zdrojů nesdílejí. Nový `source_type_id` = nové řádky (jinak `apply_type_mapping` nic nepřemapuje). Forge čte vrstvu `bronze`; `raw` řádky jsou referenční pro ingest/notebook.
 - **Šablony nemají fallback** — chybějící `dbt_model_{source_id}_{write_mode}.sql.j2` = `FileNotFoundError`. Pro mode, který zdroj reálně nepoužívá, šablonu netřeba.
 - **`active_flag=0` v `def.ObjectDefinitions`** přeskočí objekt v model, contract i selectors generátoru — záznam v metadatech ale zůstává. `--all-active` taky takový objekt ignoruje (filtruje `active_flag=1`), takže deaktivace v def je spolehlivý killswitch napříč všemi generátory.
 - **Nový zdroj s views** — introspekce u views nenajde PK ani watermark; hned po prvním `metadata` runu projdi enrich (`--generators enrich`), jinak všechno pojede full/table.

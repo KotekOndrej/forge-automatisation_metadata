@@ -1,7 +1,8 @@
 from generators.base import BaseMetadataGenerator
 from fabric.connection import get_fabric_connection
-from fabric.source_definition import resolve_target_schema, is_lakehouse
+from fabric.source_definition import resolve_target_schema, is_lakehouse, is_adls
 from utils.type_formatter import normalize_name, normalize_object_type
+from utils.naming import S4_DEFAULT_PREFIX_PATTERN, s4_bronze_table_name
 
 
 # object_type předregistrace (API/Lakehouse objekt bez nalodovaných dat → connector
@@ -27,7 +28,14 @@ class ObjectGenerator(BaseMetadataGenerator):
         self.objects_missing = [o for o in self.object_list if o.lower() not in found_names]
 
         results       = {}
+        # target_schema je GENERICKÉ pro všechny zdroje ({short}_{db}_{schema} =
+        # s4_qs4_c_300 pro S4 díky metadata-driven scope --database=qs4/--schema=c_300).
+        # S4/ADLS se liší jen názvem TABULKY (strip Datasphere prefixu 3LT_) a tím, že
+        # source zůstává raw 3LT_ název. Ostatní zdroje: target_table == source_table.
+        adls          = is_adls(self.source_def)
         target_schema = resolve_target_schema(self.source_def, self.database_name, self.schema_name)
+        if adls:
+            prefix_pattern = (self.credentials or {}).get("source_prefix_pattern") or S4_DEFAULT_PREFIX_PATTERN
 
         conn = get_fabric_connection(write=True)
         try:
@@ -40,7 +48,16 @@ class ObjectGenerator(BaseMetadataGenerator):
                 # zůstane NULL (nebo PREREGISTERED_OBJECT_TYPE); re-run po ingestu ho přepíše.
                 obj_type        = normalize_object_type(obj_row["object_type"])   # → 'base_table' / 'view' / None
                 obj_type        = obj_type if obj_type else PREREGISTERED_OBJECT_TYPE
-                stored_obj_name = normalize_name(obj_name, self.is_lowercase)
+
+                # source_table = co je v LH_Raw (S4: raw 3LT_ název, jinak normalizovaný název);
+                # target_table = Bronze cíl (S4: přejmenovaný, jinak == source).
+                if adls:
+                    source_table = obj_name          # 3LT_… – case zachován (match je přes LOWER)
+                    target_table = s4_bronze_table_name(obj_name, obj_row.get("folder"),
+                                                        prefix_pattern)
+                else:
+                    source_table = normalize_name(obj_name, self.is_lowercase)
+                    target_table = source_table
 
                 cursor.execute("""
                     SELECT object_id
@@ -53,7 +70,7 @@ class ObjectGenerator(BaseMetadataGenerator):
                     self.source_def["source_definitions_id"],
                     self.database_name.lower(),
                     self.schema_name.lower(),
-                    stored_obj_name,
+                    source_table,
                 )
                 existing = cursor.fetchone()
 
@@ -86,7 +103,7 @@ class ObjectGenerator(BaseMetadataGenerator):
                     """,
                         self.source_def["source_definitions_id"],
                         target_schema,
-                        stored_obj_name,
+                        target_table,
                     )
                     claimed = cursor.fetchone()
 
@@ -94,7 +111,7 @@ class ObjectGenerator(BaseMetadataGenerator):
                         results[obj_name] = {
                             "status":     "target_conflict",
                             "claimed_by": claimed[0],
-                            "target":     stored_obj_name,
+                            "target":     target_table,
                         }
                         continue
 
@@ -115,15 +132,17 @@ class ObjectGenerator(BaseMetadataGenerator):
                         self.source_def["source_definitions_id"],
                         self.database_name.lower(),
                         self.schema_name.lower(),
-                        stored_obj_name,
+                        source_table,
                         target_schema,
-                        stored_obj_name,
+                        target_table,
                         1,
                         "full",
                         1,
                         obj_type,
                     )
-                    results[obj_name] = {"status": "inserted"}
+                    results[obj_name] = {"status": "inserted",
+                                         "target_schema": target_schema,
+                                         "target_table":  target_table}
 
         finally:
             conn.close()
@@ -139,7 +158,11 @@ class ObjectGenerator(BaseMetadataGenerator):
         if inserted:
             print(f"  ✓ Nově vloženo ({len(inserted)}):")
             for obj in inserted:
-                print(f"     + {normalize_name(obj, self.is_lowercase)} → {target_schema}.{normalize_name(obj, self.is_lowercase)}")
+                info = results[obj]
+                # S4 přejmenovává → ber uložené target názvy; jinak target == normalizovaný source.
+                ts = info.get("target_schema", target_schema)
+                tt = info.get("target_table", normalize_name(obj, self.is_lowercase))
+                print(f"     + {obj} → {ts}.{tt}")
 
         if existing:
             print(f"  ⚠  Již existuje, přeskočeno ({len(existing)}):")
@@ -149,7 +172,7 @@ class ObjectGenerator(BaseMetadataGenerator):
         if conflicts:
             print(f"  ✗ Konflikt targetu ({len(conflicts)}):")
             for obj, info in conflicts:
-                print(f"     - {obj} → target '{info['target']}' v {target_schema} už drží source '{info['claimed_by']}'")
+                print(f"     - {obj} → target '{info['target']}' už drží source '{info['claimed_by']}'")
             print(f"     (přejmenuj target ručně, nebo objekt vynech ze --objects)")
 
         if self.objects_missing:

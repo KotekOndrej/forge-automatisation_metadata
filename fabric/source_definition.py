@@ -50,19 +50,34 @@ def load_source_definition(source_id: int = None, source_name: str = None) -> di
 
 def is_lakehouse(source_def: dict) -> bool:
     """
-    True pro zdroje, které se NEintrospektují z on-prem DB, ale z Fabric Lakehouse
+    True pro zdroje, které se introspektují z Fabric Lakehouse SQL endpointu
     (data landují až ingestem – typicky API/REST_API). Řídí se `format_type`:
-    cokoli jiného než 'SQL'/NULL je Lakehouse režim (REST_API, do budoucna další).
+    cokoli jiného než 'SQL'/'ADLS2'/NULL je Lakehouse režim.
+
+    POZOR: 'ADLS2' NENÍ lakehouse – čte se z blob storage (JSON metadata), ne ze
+    SQL endpointu, má vlastní konektor a scope z CLI (viz is_adls).
     """
     fmt = (source_def.get("format_type") or "SQL").upper()
-    return fmt != "SQL"
+    return fmt not in ("SQL", "ADLS2")
+
+
+def is_adls(source_def: dict) -> bool:
+    """
+    True pro zdroje čtené z Azure ADLS2 (blob storage) – `format_type='ADLS2'`.
+    Metadata (struktura/typy/PK) se čtou z JSON sidecaru, ne ze SQL. Vlastní
+    konektor (AdlsConnector) + SPN z Key Vaultu + scope (systém/složka/tabulka)
+    z CLI (--database/--schema/--objects). Datasphere-specifika řeší format handler
+    zvolený podle connection_json.metadata_format.
+    """
+    return (source_def.get("format_type") or "").upper() == "ADLS2"
 
 
 def resolve_target_schema(source_def: dict, database: str, schema: str) -> str:
     """
     Cílové schéma v LH_Raw – kam ingest lodí a odkud čte dbt source.
 
-    - SQL zdroj: konvence {short_name}_{db}_{schema} (lowercase).
+    - SQL / ADLS(S4) zdroj: konvence {short_name}_{db}_{schema} (lowercase).
+      S4 je metadata-driven (--database=qs4, --schema=c_300) → s4_qs4_c_300 genericky.
     - Lakehouse/API zdroj: přímo `schema` (= lakehouse_schema po resolvnutí v main.py);
       data žijí v LH_Raw.<lakehouse_schema>, konvence {short}_{db}_{schema} se nepoužívá.
     """
@@ -71,24 +86,41 @@ def resolve_target_schema(source_def: dict, database: str, schema: str) -> str:
     return bronze_target_schema(source_def["short_name"], database, schema)
 
 
-def load_type_mappings(source_type_id: int) -> dict:
+def load_type_mappings(source_type_id: int, target_layer: str = "bronze") -> dict:
     """
-    Načte záznamy z def.DataTypeMapping.
-    Vrací dict: { source_data_type: {"target": target_data_type, "use_precision": int} }
-    use_precision=1 → zachovat délku/přesnost ze zdroje (default)
-    use_precision=0 → použít jen cílový typ bez přesnosti (např. int → bigint, ne bigint(10,0))
+    Načte záznamy z def.DataTypeMapping pro daný zdroj a CÍLOVOU VRSTVU.
+    Vrací dict:
+      { source_data_type: {"target", "use_precision", "length_multiplier",
+                           "length_offset", "max_length_cap", "default_length"} }
+
+    target_layer='bronze' (default) → T-SQL typy pro Fabric Warehouse (čte forge/contract).
+    target_layer='raw'              → Spark/Delta typy pro LH_Raw (referenční, forge nečte).
+
+    Filtr na target_layer je NUTNÝ: zdroje s bronze i raw řádky (např. sap_hana) mají
+    stejný source_data_type ve dvou vrstvách – bez filtru by se klíče v dictu přepsaly.
+
+    length_* sloupce (mohou být NULL) řídí transformaci jednotek délky v apply_type_mapping
+    (SAP HANA znaky → Fabric byty). Pro zdroje bez nich (SQL Server) jsou NULL → beze změny.
     """
     query = """
-        SELECT source_data_type, target_data_type, use_precision
+        SELECT source_data_type, target_data_type, use_precision,
+               length_multiplier, length_offset, max_length_cap, default_length
         FROM [def].[DataTypeMapping]
-        WHERE source_type_id = ?
+        WHERE source_type_id = ? AND target_layer = ?
     """
     conn = get_fabric_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute(query, source_type_id)
+        cursor.execute(query, source_type_id, target_layer)
         return {
-            row[0].lower(): {"target": row[1], "use_precision": int(row[2])}
+            row[0].lower(): {
+                "target":            row[1],
+                "use_precision":     int(row[2]),
+                "length_multiplier": row[3],
+                "length_offset":     row[4],
+                "max_length_cap":    row[5],
+                "default_length":    row[6],
+            }
             for row in cursor.fetchall()
         }
     finally:
@@ -110,6 +142,29 @@ def get_credentials(source_def: dict) -> dict:
             f"(očekává se {{server, port, auth_type}})."
         )
     conn = json.loads(source_def["connection_json"])
+
+    # ADLS2 zdroje (SAP S4 / Datasphere): connection_json drží JEN public věci
+    # {metadata_format, storage_account, container, folders, metadata_filename}.
+    # SPN secrety (tenant_id/client_id/client_secret) se – stejně jako u SQL zdroje –
+    # resolvují z Key Vaultu podle key_vault_secrets_json {field: secret_name} a
+    # key_vault_url; hotové hodnoty předáme konektoru pod conn["spn"]. MUSÍ být před
+    # is_lakehouse (které by spadlo na chybějící sql_endpoint).
+    if is_adls(source_def):
+        if not conn.get("storage_account") or not conn.get("container"):
+            raise ValueError(
+                f"ADLS zdroj '{source_def['source_name']}' musí mít v connection_json "
+                f"vyplněné 'storage_account' a 'container'."
+            )
+        if not source_def.get("key_vault_secrets_json"):
+            raise ValueError(
+                f"ADLS zdroj '{source_def['source_name']}' nemá key_vault_secrets_json. "
+                f"Vyplň SPN mapping {{field: secret_name}}, např. "
+                f'{{"tenant_id":"...","client_id":"...","client_secret":"..."}}.'
+            )
+        spn_map = json.loads(source_def["key_vault_secrets_json"])
+        kv_url  = source_def.get("key_vault_url")   # None → default z config.shared
+        conn["spn"] = {field: get_secret(name, vault_url=kv_url) for field, name in spn_map.items()}
+        return conn
 
     # API/Lakehouse zdroje: connection_json drží {sql_endpoint, lakehouse_database,
     # lakehouse_schema, endpoints}. Připojení jde přes AAD token (LakehouseRawConnector),
