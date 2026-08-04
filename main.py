@@ -22,6 +22,7 @@ from fabric.active_objects             import load_active_object_groups
 # Registr generátorů
 # ============================================================
 GENERATOR_MAP = {
+    
     "metadata":       ["ObjectGenerator", "ColumnGenerator"],
     "increment_config": ["IncrementConfigGenerator"],
     "dbt_model":      ["DbtModelGenerator"],
