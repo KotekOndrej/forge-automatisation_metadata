@@ -1,0 +1,178 @@
+-- ═══ AUTO-GENERATED — do not edit above this line ═══
+{{ config(
+    materialized='incremental',
+    incremental_strategy='delete+insert',
+    unique_key=<< unique_key >>,
+    on_schema_change='append_new_columns'
+) }}
+
+-- SCD2 odvozená z CDC událostí. Bronze drží HISTORII: jedna řádka = jedna verze
+-- záznamu, platná od valid_from do valid_to (otevřená verze má sentinel 9999-12-31).
+-- Smazání se NEmaže fyzicky – zapíše se jako verze s is_deleted = 1 (tombstone),
+-- proto tahle šablona ZÁMĚRNĚ nepoužívá delete_condition jako dbt_model_7_increment.
+--
+-- Strategie je delete+insert podle PŘIROZENÉHO klíče, ne merge: řetěz dotčeného PK se
+-- přestavuje celý (nová událost může změnit valid_to už uzavřené verze), takže se
+-- staré verze smažou a vloží se přepočítané. Odpovídá legacy proceduře usp_load_*,
+-- která dělá DELETE + INSERT nad #new_scd2.
+
+WITH raw_new AS (
+    SELECT
+        << source_columns >>,
+        log_pipeline_id
+    FROM {{ source('<< source_name >>', '<< table_name >>') }}
+    {% if is_incremental() %}
+    WHERE log_pipeline_id > {{ get_max_log_pipeline_id() }}
+    {% endif %}
+),
+
+{% if is_incremental() %}
+-- Dotčené klíče = ty, na které přišla nová událost. Jen jejich řetězy se přestavují.
+-- Sloupce dostávají prefix __k_, aby se při joinu nekřížily s názvy z cílové tabulky
+-- a `output_columns` mohly zůstat nekvalifikované.
+affected AS (
+    SELECT DISTINCT <% for c in merge_key_list %><< c >> AS __k_<< c >><% if not loop.last %>, <% endif %><% endfor +%>
+    FROM raw_new
+),
+
+-- Stávající verze dotčených klíčů zpátky jako události. Bronze si drží CDC sloupce,
+-- takže každá uložená verze JE původní událost – řetěz jde přepočítat bez sáhnutí
+-- do raw historie (ta už může být po retenci pryč).
+--
+-- ⚠ INNER JOIN, ne EXISTS: Fabric Warehouse neumí odkázat na CTE zevnitř EXISTS
+-- poddotazu ("Invalid object name"). Legacy procedura to řeší stejně – na CTE joinuje,
+-- EXISTS používá jen proti skutečným a temp tabulkám.
+existing AS (
+    SELECT
+        << output_columns >>
+    FROM {{ this }} t
+    INNER JOIN affected a
+        ON <% for c in merge_key_list %>t.<< c >> = a.__k_<< c >><% if not loop.last %> AND <% endif %><% endfor +%>
+),
+
+events AS (
+    SELECT * FROM raw_new
+    UNION ALL
+    SELECT * FROM existing
+),
+{% else %}
+events AS (
+    SELECT * FROM raw_new
+),
+{% endif %}
+
+-- At-least-once load může tutéž událost přinést dvakrát. Bez tohohle kroku by
+-- duplicitní 'D' prošlo hash filtrem níž (podmínka `__operation_type = 'D'` platí
+-- bez ohledu na hash) a vyrobilo dvě verze se stejným valid_from.
+deduped AS (
+    SELECT * FROM (
+        SELECT *,
+            ROW_NUMBER() OVER (
+                PARTITION BY << merge_key_columns >>, __timestamp, COALESCE(__sequence_number, 0)
+                ORDER BY log_pipeline_id DESC
+            ) AS __dedup_rn
+        FROM events
+    ) d
+    WHERE __dedup_rn = 1
+),
+
+-- Hash JEN z business sloupců – technické __* se mění každou událostí a do change
+-- detection nepatří. CAST prvního sloupce na VARCHAR(MAX) je záměr: řetězení
+-- VARCHAR(8000) by výsledek tiše uřízlo na 8000 znacích a u širokých tabulek by se
+-- změny v koncových sloupcích vůbec neprojevily. CHAR(31) je oddělovač, CHAR(0)
+-- zástupce za NULL (jinak by `+` s NULL vrátilo NULL a rozbilo hash).
+hashed AS (
+    SELECT *,
+        HASHBYTES('SHA2_256',
+            << scd2_hash_expr >>
+        ) AS __row_hash
+    FROM deduped
+),
+
+with_lag AS (
+    SELECT *,
+        LAG(__row_hash) OVER (
+            PARTITION BY << merge_key_columns >>
+            ORDER BY __timestamp, COALESCE(__sequence_number, 0)
+        ) AS __prev_hash,
+        LAG(__operation_type) OVER (
+            PARTITION BY << merge_key_columns >>
+            ORDER BY __timestamp, COALESCE(__sequence_number, 0)
+        ) AS __prev_op
+    FROM hashed
+),
+
+-- Změnové body řetězu. Událost bez business změny se zahodí, ale mazání a první
+-- událost po mazání se drží vždy – jinak by tombstone zmizel nebo by se po obnovení
+-- záznamu nezaložila nová verze.
+changes AS (
+    SELECT * FROM with_lag
+    WHERE __prev_hash IS NULL
+       OR __row_hash <> __prev_hash
+       OR __operation_type = 'D'
+       OR __prev_op = 'D'
+),
+
+chain AS (
+    SELECT
+        << output_columns >>,
+        CASE WHEN __operation_type = 'D' THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END AS is_deleted,
+        __timestamp AS valid_from,
+        COALESCE(
+            LEAD(__timestamp) OVER (
+                PARTITION BY << merge_key_columns >>
+                ORDER BY __timestamp, COALESCE(__sequence_number, 0)
+            ),
+            CAST('9999-12-31 23:59:59.999999' AS datetime2(6))
+        ) AS valid_to
+    FROM changes
+)
+
+{% if is_incremental() %}
+-- Prune: klíč, jehož přepočítaný řetěz je identický se stávajícím, se z dávky vyhodí.
+-- Není to kosmetika – na reálných datech je ~25 % delt bez business změny, takže by se
+-- jinak zbytečně přepisovalo 36–60 % dotčených řetězů. Porovnává se počet verzí
+-- a CHECKSUM_AGG nad (valid_from, valid_to, is_deleted), stejně jako v legacy proceduře.
+, new_chain AS (
+    SELECT << merge_key_columns >>,
+        COUNT(*) AS __cnt,
+        CHECKSUM_AGG(CHECKSUM(valid_from, valid_to, is_deleted)) AS __chain_hash
+    FROM chain
+    GROUP BY << merge_key_columns >>
+),
+
+old_chain AS (
+    SELECT << merge_key_columns >>,
+        COUNT(*) AS __cnt,
+        CHECKSUM_AGG(CHECKSUM(valid_from, valid_to, is_deleted)) AS __chain_hash
+    FROM {{ this }} t
+    INNER JOIN affected a
+        ON <% for c in merge_key_list %>t.<< c >> = a.__k_<< c >><% if not loop.last %> AND <% endif %><% endfor +%>
+    GROUP BY << merge_key_columns >>
+),
+
+changed_keys AS (
+    SELECT <% for c in merge_key_list %>n.<< c >><% if not loop.last %>, <% endif %><% endfor +%>
+    FROM new_chain n
+    LEFT JOIN old_chain o
+        ON <% for c in merge_key_list %>n.<< c >> = o.<< c >><% if not loop.last %> AND <% endif %><% endfor +%>
+    WHERE o.__cnt IS NULL
+       OR n.__cnt <> o.__cnt
+       OR n.__chain_hash <> o.__chain_hash
+),
+
+-- changed_keys je jeden řádek na klíč (vzniká z GROUP BY), takže join nic nemnoží.
+base AS (
+    SELECT c.*
+    FROM chain c
+    INNER JOIN changed_keys k
+        ON <% for col in merge_key_list %>c.<< col >> = k.<< col >><% if not loop.last %> AND <% endif %><% endfor +%>
+)
+{% else %}
+, base AS (
+    SELECT * FROM chain
+)
+{% endif %}
+-- ═══ CUSTOM CODE — edit below this line ═══
+
+SELECT * FROM base

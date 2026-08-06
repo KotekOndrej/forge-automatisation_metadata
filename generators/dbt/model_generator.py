@@ -109,27 +109,7 @@ class DbtModelGenerator(BaseDbtGenerator):
             ]
 
             # write_mode-specifická úprava MERGE klíče (SCD2 sloupce):
-            if write_mode == "increment":
-                # Ingest přináší jen aktuální záznamy (valid_to = '2999-12-31').
-                # Bronze nikdy neobsahuje historii → MERGE klíč = přirozený klíč
-                # bez obou SCD2 sloupců.
-                pk_cols = [c for c in pk_cols if c.lower() not in ("valid_from", "valid_to")]
-            elif write_mode == "increment_scd2":
-                # Ingest přináší nové i uzavřené verze (valid_from > X OR valid_to > X).
-                # Bronze uchovává historii → MERGE klíč = přirozený klíč + valid_from;
-                # valid_to se vylučuje, protože se při zavírání verze aktualizuje.
-                # Bez přirozeného klíče se valid_from nepřidává – prázdné pk_cols
-                # spadnou níž do downgrade na full (MERGE jen přes valid_from by kolidoval).
-                pk_cols = [c for c in pk_cols if c.lower() != "valid_to"]
-                if pk_cols and not any(c.lower() == "valid_from" for c in pk_cols):
-                    vf_col = next(
-                        (r["custom_column_name"] or r["default_column_name"]
-                         for _, r in cols_df.iterrows()
-                         if (r["custom_column_name"] or r["default_column_name"]).lower() == "valid_from"),
-                        None,
-                    )
-                    if vf_col:
-                        pk_cols.append(vf_col)
+            pk_cols = adjust_pk_for_write_mode(pk_cols, write_mode, cols_df)
 
             # dbt template mode: write_mode přímo, POKUD existuje efektivní PK
             # (MERGE ho potřebuje pro unique_key). Bez PK → downgrade na 'full',
@@ -174,20 +154,40 @@ class DbtModelGenerator(BaseDbtGenerator):
             # Při downgrade zůstane None – full šablona unique_key nereferencuje.
             unique_key = "[" + ", ".join(f"'{c}'" for c in pk_cols) + "]" if pk_cols else None
 
+            # Týž klíč jako unique_key, ale jako holý SQL seznam pro PARTITION BY v dedup CTE.
+            # Increment/SCD2 šablony MUSÍ partitionovat podle NĚJ, ne podle parts["pk_columns"]:
+            # ten je neupravený a s unique_key by se rozešel (u increment_scd2 by dedup zahodil
+            # historické verze ještě před MERGE = tichá ztráta dat). Full šablona dál jede na
+            # pk_columns – nepoužívá unique_key, takže se u ní ty dva klíče nemají kde potkat.
+            merge_key_columns = ", ".join(pk_cols)
+
+            # SCD2 šablona potřebuje klíč i jako LIST, aby si v Jinja smyčce postavila
+            # JOIN podmínky (a.col = t.col AND …) – ty ze stringu poskládat nejdou.
+            # POZOR na `unique_key` u increment_scd2: adjust_pk_for_write_mode sice
+            # `valid_from` přidává, ale u zdrojů, které SCD2 teprve ODVOZUJÍ z CDC
+            # (ADLS/Datasphere), žádný `valid_from` v ColumnDefinitions není – vzniká až
+            # v šabloně. merge_key_cols proto zůstává PŘIROZENÝ klíč, což je přesně to,
+            # co delete+insert potřebuje (maže se celý řetěz dotčeného PK, ne jedna verze).
+            merge_key_list = list(pk_cols)
+
             output_dir  = staging_bronze_dir(self.output_path, source_short, db, schema)
             output_dir.mkdir(parents=True, exist_ok=True)
             output_file = output_dir / f"{model_name}.sql"
 
             template      = _get_template(env, source_id, dbt_template_mode)
             rendered_full = template.render(
-                source_name    = source_name,
-                table_name     = table_name,
-                write_mode     = write_mode,
-                unique_key     = unique_key,
-                source_columns = source_columns,
-                pk_columns     = parts["pk_columns"],
-                output_columns = parts["output_columns"],
-                obj            = obj_dict,          # forward-compat: bucket_by, partition_by, cluster_by, …
+                source_name       = source_name,
+                table_name        = table_name,
+                write_mode        = write_mode,
+                unique_key        = unique_key,
+                source_columns    = source_columns,
+                pk_columns        = parts["pk_columns"],
+                merge_key_columns = merge_key_columns,
+                merge_key_list    = merge_key_list,
+                business_columns  = parts["business_columns"],
+                scd2_hash_expr    = build_scd2_hash_expr(parts["business_columns"]),
+                output_columns    = parts["output_columns"],
+                obj               = obj_dict,       # forward-compat: bucket_by, partition_by, cluster_by, …
             )
             content, custom_preserved = _merge_with_existing(rendered_full, output_file)
             output_file.write_text(content, encoding="utf-8")
@@ -285,15 +285,81 @@ def _merge_with_existing(rendered: str, output_file: Path) -> tuple[str, bool]:
     return auto_section + CUSTOM_SEPARATOR + custom_code, custom_preserved
 
 
+def build_scd2_hash_expr(business_columns, indent=" " * 12) -> str:
+    """
+    Argument pro HASHBYTES('SHA2_256', …) nad business sloupci – row hash pro SCD2
+    change detection.
+
+    Vzor převzat z legacy generátoru (`NB_Create_Bronze_Structures`, buňka 9), včetně
+    důvodů: `+` místo CONCAT (Fabric parser CONCAT nad 254 argumenty odmítá, `+` limit
+    nemá), CHAR(31) jako oddělovač hodnot, CHAR(0) jako zástupce za NULL (`+` s NULL
+    vrací NULL a rozbil by hash).
+
+    JEDINÁ ODCHYLKA od legacy: první sloupec se castuje na VARCHAR(MAX), ne VARCHAR(8000).
+    Legacy řetězí samé VARCHAR(8000), takže výsledek je taky VARCHAR(8000) a T-SQL ho
+    TIŠE uřízne – u širokých tabulek (u S4 běžně 150–230 sloupců) se změny v koncových
+    sloupcích do hashe vůbec nedostanou a SCD2 je přehlédne. MAX na prvním operandu
+    povýší typ celého výrazu.
+    """
+    if not business_columns:
+        return "CHAR(0)"
+    parts = [f"ISNULL(CAST({business_columns[0]} AS VARCHAR(MAX)), CHAR(0))"]
+    parts += [f"+ CHAR(31) + ISNULL(CAST({c} AS VARCHAR(8000)), CHAR(0))"
+              for c in business_columns[1:]]
+    return ("\n" + indent).join(parts)
+
+
+def adjust_pk_for_write_mode(pk_cols, write_mode, cols_df):
+    """
+    Upraví efektivní PK na MERGE klíč podle write_mode (SCD2 sloupce). Vrací NOVÝ list.
+
+    'full'            → beze změny (full nemerguje, klíč slouží jen dedup PARTITION BY).
+    'increment'       → přirozený klíč BEZ obou SCD2 sloupců. Ingest přináší jen aktuální
+                        záznamy (valid_to = '2999-12-31'), bronze nikdy nedrží historii.
+    'increment_scd2'  → přirozený klíč + valid_from; valid_to se vylučuje, protože se při
+                        zavírání verze aktualizuje. Bez přirozeného klíče se valid_from
+                        NEpřidává – prázdný výsledek spadne v generate() do downgrade na
+                        full (MERGE jen přes valid_from by kolidoval napříč entitami).
+
+    Výstup je zdroj pravdy pro unique_key I pro merge_key_columns, takže se dedup klíč
+    a MERGE klíč nemohou rozejít.
+    """
+    if write_mode == "increment":
+        return [c for c in pk_cols if c.lower() not in ("valid_from", "valid_to")]
+
+    if write_mode == "increment_scd2":
+        adjusted = [c for c in pk_cols if c.lower() != "valid_to"]
+        if adjusted and not any(c.lower() == "valid_from" for c in adjusted):
+            vf_col = next(
+                (r["custom_column_name"] or r["default_column_name"]
+                 for _, r in cols_df.iterrows()
+                 if (r["custom_column_name"] or r["default_column_name"]).lower() == "valid_from"),
+                None,
+            )
+            if vf_col:
+                adjusted.append(vf_col)
+        return adjusted
+
+    return list(pk_cols)
+
+
 def build_column_parts(cols_df, is_adls, indent="        "):
     """
     Z cols_df sestaví části pro dbt model šablonu:
       - source_columns: CAST([raw] AS typ) AS snake  (raw = PascalCase source_column_name
         pro ADLS, jinak snake default_column_name). CAST jen pro varchar; ostatní projdou.
-      - pk_columns:     snake názvy efektivních PK, čárkou (PARTITION BY).
+      - pk_columns:     snake názvy efektivních PK, čárkou (PARTITION BY ve FULL šabloně).
       - output_columns: snake názvy všech sloupců + log_pipeline_id (finální projekce).
+      - business_columns: LIST snake názvů BUSINESS sloupců, tj. bez technických `__*`
+        (CDC metadata) a bez log_pipeline_id. SCD2 šablona z nich staví row hash pro
+        change detection – technické sloupce se do hashe nesmí dostat, jinak by každá
+        CDC událost vypadala jako změna a SCD2 řetěz by rostl bez důvodu.
+
+    ⚠ pk_columns je NEUPRAVENÝ dle write_mode. Increment/SCD2 šablony musí partitionovat
+    podle `merge_key_columns`, které generate() staví z adjust_pk_for_write_mode() – ze
+    stejného seznamu jako unique_key.
     """
-    source_exprs, pk_cols, out_cols = [], [], []
+    source_exprs, pk_cols, out_cols, biz_cols = [], [], [], []
     for _, col in cols_df.iterrows():
         raw_col   = col["source_column_name"] if is_adls else col["default_column_name"]
         effective = col["custom_column_name"] or col["default_column_name"]
@@ -302,9 +368,11 @@ def build_column_parts(cols_df, is_adls, indent="        "):
         expr      = f"CAST([{raw_col}] AS {cast_to})" if cast_to else f"[{raw_col}]"
         source_exprs.append(f"{expr} AS {effective}")
         out_cols.append(effective)
+        if not effective.startswith("__"):
+            biz_cols.append(effective)
         # pk_columns tady = UNADJUSTED efektivní PK (bez write_mode/SCD2 stripping) –
         # správné pro full-load PARTITION BY. Increment/SCD2 šablony MUSÍ použít
-        # write_mode-upravený klíč z generate() (pk_cols/unique_key), ne tento.
+        # `merge_key_columns` (adjust_pk_for_write_mode), ne tento.
         if effective_is_primary_key(col.get("custom_is_primary_key"),
                                     col.get("default_is_primary_key")):
             pk_cols.append(effective)
@@ -312,7 +380,8 @@ def build_column_parts(cols_df, is_adls, indent="        "):
     # nikdy v ColumnDefinitions). Pokud by se to změnilo, sloupec se vyemituje 2x.
     out_cols.append("log_pipeline_id")
     return {
-        "source_columns": (",\n" + indent).join(source_exprs),
-        "pk_columns":     ", ".join(pk_cols),
-        "output_columns": (",\n" + indent).join(out_cols),
+        "source_columns":   (",\n" + indent).join(source_exprs),
+        "pk_columns":       ", ".join(pk_cols),
+        "output_columns":   (",\n" + indent).join(out_cols),
+        "business_columns": biz_cols,
     }

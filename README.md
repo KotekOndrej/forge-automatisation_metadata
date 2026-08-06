@@ -490,8 +490,8 @@ Metadata objektů – tabulky/views, write_mode, increment_col.
 
 | Sloupec | Kdo plní | Popis |
 |---|---|---|
-| `write_mode` | skript + uživatel/enrich | Pokyn pro ingest pipeline. Povolené hodnoty = `config.shared.WRITE_MODES` (`full` / `increment` / `increment_scd2`). ObjectGenerator zakládá `full`; ColumnGenerator povyšuje **jen** `full` → `increment` při autodetekci watermarku — ručně nastavená hodnota (vč. `increment_scd2`) se nikdy nepřepíše ani nedowngraduje. |
-| `increment_col` | skript + uživatel/enrich | Watermark sloupec pro delta load (effective name). Autodetekce (`config.shared.INCREMENTAL_COLUMN_CANDIDATES`, dnes `valid_from`; první nalezený kandidát vyhrává) plní **jen NULL** — ruční/enrich hodnota má přednost. Re-detekci vynutíš: `UPDATE ... SET increment_col = NULL` + metadata re-run. Konflikt (autodetekce našla jiný sloupec, než je uložený) se jen reportuje. Ingest má vlastní fallback: `NULL` + `write_mode='increment'` → použije `valid_from`. |
+| `write_mode` | skript + uživatel/enrich | Pokyn pro ingest pipeline. Povolené hodnoty = `config.shared.WRITE_MODES` (`full` / `increment` / `increment_scd2`). **Nastavuje se přes Forge:** `--write-mode <mode>` (enrich generátor; funguje i s `--no-interactive` a i na objektech, kterým jinak nic nechybí) nebo interaktivním `--generators enrich`. Ruční UPDATE není potřeba. ObjectGenerator zakládá `full`; ColumnGenerator povyšuje **jen** `full` → `increment` při autodetekci watermarku — ručně nastavená hodnota (vč. `increment_scd2`) se nikdy nepřepíše ani nedowngraduje. |
+| `increment_col` | skript + uživatel/enrich | **Predikát do dotazu na zdroj** — `load.f_S4_plan` z něj staví `AND <increment_col> >= '<last_modified>'`. Má smysl jen u zdrojů, na které se ingest **dotazuje SQL**. U zdrojů řízených složkami (`format_type='ADLS2'`) zůstává **záměrně NULL**: ingest vybírá soubory podle struktury složek a dbt model filtruje přes `log_pipeline_id`, nikdy přes sloupec ze zdroje — enrich to proto u nich nehlásí jako nález. Watermark sloupec pro delta load (effective name). Autodetekce (`config.shared.INCREMENTAL_COLUMN_CANDIDATES`, dnes `valid_from`; první nalezený kandidát vyhrává) plní **jen NULL** — ruční/enrich hodnota má přednost. Re-detekci vynutíš: `UPDATE ... SET increment_col = NULL` + metadata re-run. Konflikt (autodetekce našla jiný sloupec, než je uložený) se jen reportuje. Ingest má vlastní fallback: `NULL` + `write_mode='increment'` → použije `valid_from`. |
 | `increment_definitions_id` | uživatel | FK na `def.IncrementDefinitions` — inkrementální okno pro ingest. Framework generátory ho neplní (ruční správa). |
 
 #### Ruční přejmenování targetu (rename workflow)
@@ -895,7 +895,28 @@ ruční doplnění přes `enrich` generátor). Nový mode = jen nová šablona, 
 Non-full mode vyžaduje efektivní PK — bez něj model generátor objekt downgraduje na `full`
 šablonu s warningem (MERGE bez `unique_key` nejde).
 
-Příklady: `dbt_model_3_full.sql.j2`, `dbt_model_3_increment.sql.j2`, `dbt_model_5_full.sql.j2` (Nielsen), `dbt_model_7_full.sql.j2` (S4HANA).
+Příklady: `dbt_model_3_full.sql.j2`, `dbt_model_3_increment.sql.j2`, `dbt_model_5_full.sql.j2` (Nielsen), `dbt_model_7_{full,increment,increment_scd2}.sql.j2` (S4HANA).
+
+> **Stejný `write_mode` neznamená stejnou šablonu.** `increment_scd2` u zdroje 3 jen
+> upsertuje SCD2 řádky, které už takhle přijdou z ingestu — proto `merge` s klíčem
+> `(pk, valid_from)`. U zdroje 7 se SCD2 **odvozuje z CDC událostí**, takže se přestavuje
+> celý řetěz dotčeného klíče — proto `delete+insert` s **přirozeným** klíčem. Šablona je
+> per zdroj právě proto, aby tohle šlo.
+
+**SCD2 mění i contract.** `increment_scd2` model emituje tři sloupce navíc
+(`is_deleted`, `valid_from`, `valid_to`) na úplném konci tabulky. Protože contract má
+`enforced: true`, **musí je deklarovat i `dbt_contract.yml.j2`** — jinak dbt model odmítne
+na neshodě se smlouvou. `DbtContractGenerator` proto zrcadlí downgrade z model generátoru:
+bez efektivního PK spadne objekt na `full` a SCD2 sloupce se neemitují ani v jednom.
+Klíč řádku je u SCD2 `(přirozený klíč, valid_from)` — jedna tabulka drží víc verzí
+téhož klíče.
+
+**Write_mode-upravený MERGE klíč.** `def.ObjectDefinitions.write_mode` neurčuje jen výběr
+šablony — mění i **klíč**. `adjust_pk_for_write_mode()` (`generators/dbt/model_generator.py`)
+z efektivního PK odvodí klíč pro MERGE: `increment` zahodí `valid_from` i `valid_to`
+(bronze nedrží historii), `increment_scd2` zahodí `valid_to` a `valid_from` naopak doplní
+(bronze historii drží). Z výsledku vzniká `unique_key` i `merge_key_columns` — viz tabulka
+níže. `full` klíč nemění.
 
 **Žádný fallback** – chybějící šablona = `FileNotFoundError`. Každý zdroj a mode musí mít svůj soubor.
 
@@ -919,7 +940,11 @@ Contract šablona (`dbt_contract.yml.j2`) tohle nepotřebuje – renderuje se kl
 | `write_mode` | hodnota z `config.shared.WRITE_MODES` (`full` / `increment` / `increment_scd2`) |
 | `unique_key` | List efektivních PK sloupců pro merge, např. `['id', 'version']` (jen u non-full modů; bez efektivního PK se objekt downgraduje na `full`) |
 | `source_columns` | Hotový SELECT seznam s aliasy (custom > default). Pro ADLS2 čte `[PascalCase]` a aliasuje na snake_case. |
-| `pk_columns` | Efektivní PK jako čárkou oddělený string pro `PARTITION BY` (dedup ve `full` šabloně). Prázdný string = objekt nemá PK. **Není** upravený podle `write_mode` — increment/SCD2 šablony musí použít `unique_key`. |
+| `pk_columns` | Efektivní PK jako čárkou oddělený string pro `PARTITION BY` (dedup ve `full` šabloně). Prázdný string = objekt nemá PK. **Není** upravený podle `write_mode` — v increment/SCD2 šabloně použij `merge_key_columns`. |
+| `merge_key_columns` | Týž klíč jako `unique_key`, ale jako holý SQL seznam (`customer, valid_from`) pro `PARTITION BY` v dedup CTE. Vzniká z `adjust_pk_for_write_mode()`, tedy ze **stejného** seznamu jako `unique_key` → dedup klíč a MERGE klíč se nemohou rozejít. **Increment a SCD2 šablony musí partitionovat podle něj**, ne podle `pk_columns`: u `increment_scd2` je `pk_columns` bez `valid_from` a dedup by zahodil historické verze ještě před MERGE (tichá ztráta dat). |
+| `merge_key_list` | Týž klíč jako Python **list**, aby si šablona mohla v `<% for %>` smyčce postavit JOIN podmínky (`a.col = t.col AND …`) — ze stringu to nejde. Používá SCD2 šablona. |
+| `business_columns` | List názvů **business** sloupců, tj. bez technických `__*` a bez `log_pipeline_id`. |
+| `scd2_hash_expr` | Hotový argument pro `HASHBYTES('SHA2_256', …)` nad `business_columns` — row hash pro SCD2 change detection. Staví ho `build_scd2_hash_expr()`. |
 | `output_columns` | Všechny efektivní názvy sloupců + `log_pipeline_id`, pro finální projekci za dedup CTE. |
 | `obj` | Celý `obj_dict` z `def.ObjectDefinitions` – forward-compat pro `bucket_by`, `partition_by`, `cluster_by`, … |
 

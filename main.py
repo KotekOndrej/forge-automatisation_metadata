@@ -2,11 +2,13 @@ import argparse
 import sys
 from datetime import date
 
-from fabric.source_definition import load_source_definition, load_type_mappings, get_credentials, is_lakehouse
+from fabric.source_definition import load_source_definition, load_type_mappings, get_credentials, is_lakehouse, is_adls
 from connectors import get_connector, LakehouseRawConnector
-from config import get_target_config
+from connectors.adls import AdlsConnector
+from config import get_target_config, WRITE_MODES
 from generators.metadata.object_generator import ObjectGenerator
 from generators.metadata.column_generator import ColumnGenerator
+from generators.metadata.enrich_generator import MetadataEnrichGenerator
 from generators.dbt.model_generator     import DbtModelGenerator
 from generators.dbt.contract_generator  import DbtContractGenerator
 from generators.dbt.source_generator    import DbtSourceGenerator
@@ -22,8 +24,8 @@ from fabric.active_objects             import load_active_object_groups
 # Registr generátorů
 # ============================================================
 GENERATOR_MAP = {
-    
-    "metadata":       ["ObjectGenerator", "ColumnGenerator"],
+    "metadata":       ["ObjectGenerator", "ColumnGenerator", "MetadataEnrichGenerator"],
+    "enrich":         ["MetadataEnrichGenerator"],
     "increment_config": ["IncrementConfigGenerator"],
     "dbt_model":      ["DbtModelGenerator"],
     "dbt_contract":   ["DbtContractGenerator"],
@@ -33,7 +35,7 @@ GENERATOR_MAP = {
     "bucket_mapping": ["BucketMappingGenerator"],
     "dbt_selectors":  ["DbtBronzeSelectorsGenerator"],
     "all":            [
-        "ObjectGenerator", "ColumnGenerator",
+        "ObjectGenerator", "ColumnGenerator", "MetadataEnrichGenerator",
         "BucketEnsureGenerator",
         "BucketMappingGenerator",
         "DbtContractGenerator", "DbtSourceGenerator", "DbtModelGenerator", "DbtProjectGenerator",
@@ -44,6 +46,7 @@ GENERATOR_MAP = {
 AVAILABLE_GENERATORS = {
     "ObjectGenerator":             ObjectGenerator,
     "ColumnGenerator":             ColumnGenerator,
+    "MetadataEnrichGenerator":     MetadataEnrichGenerator,
     "DbtModelGenerator":           DbtModelGenerator,
     "DbtContractGenerator":        DbtContractGenerator,
     "DbtSourceGenerator":          DbtSourceGenerator,
@@ -83,6 +86,14 @@ parser.add_argument("--all-active",      action="store_true",
                          "Metadata generátory (ObjectGenerator/ColumnGenerator) se přeskočí.")
 parser.add_argument("--generators",      type=str, default="metadata",
                     help=f"Generátory k spuštění (default: metadata). Dostupné: {list(GENERATOR_MAP.keys())}")
+parser.add_argument("--no-interactive",  action="store_true",
+                    help="Enrich generátor se neptá – jen vypíše report s UPDATE snippety. "
+                         "Bez TTY (pipe, plánovaný task) platí automaticky.")
+parser.add_argument("--write-mode",      type=str, choices=WRITE_MODES, default=None,
+                    help="Nastaví write_mode na objektech ve scope (enrich generátor) – "
+                         "alternativa k ručnímu UPDATE v def.ObjectDefinitions. "
+                         "Funguje i s --no-interactive a i na objektech, kterým jinak nic "
+                         f"nechybí. Povolené: {', '.join(WRITE_MODES)}.")
 parser.add_argument("--git",             nargs="?", const="__ALL__", default=None, metavar="TARGET[,TARGET...]",
                     help="Aktivuje Git workflow: pull base branch + commit & push do feature branch + výpis PR URL. "
                          "Volitelně omezí jen na vybrané targety: --git bronze (jen bronze) / "
@@ -187,9 +198,12 @@ is_lowercase  = bool(source_def["is_lowercase"])
 type_mappings = load_type_mappings(source_def["source_type_id"])
 credentials   = get_credentials(source_def)
 lakehouse     = is_lakehouse(source_def)
-connector     = LakehouseRawConnector() if lakehouse else get_connector(source_type)
+adls          = is_adls(source_def)
+connector     = (AdlsConnector()          if adls
+                 else LakehouseRawConnector() if lakehouse
+                 else get_connector(source_type))
 
-# Scope (database/schema/objekty): SQL bere z CLI, API/Lakehouse z connection_json.
+# Scope (database/schema/objekty): SQL a ADLS berou z CLI, API/Lakehouse z connection_json.
 if lakehouse:
     if args.all_active:
         parser.error("--all-active není podporováno pro API/Lakehouse zdroje "
@@ -204,6 +218,20 @@ if lakehouse:
         parser.error("API/Lakehouse zdroj nemá v connection_json vyplněné 'endpoints'.")
     if not database_name or not schema_name:
         parser.error("API/Lakehouse zdroj potřebuje v connection_json 'lakehouse_database' a 'lakehouse_schema'.")
+elif adls:
+    # ADLS2 (SAP S4/Datasphere): scope z CLI, metadata-driven jako DW/API —
+    # --database = SAP systém (qs4), --schema = klient (c_300), --objects = zdrojové
+    # 3LT_ názvy. Složka/schéma vypadnou genericky (s4/qs4/c_300, s4_qs4_c_300);
+    # ADLS blob root '{system}_{client}' (qs4_300) skládá konektor. connection_json
+    # drží jen připojení (public), SPN přes key_vault_secrets_json.
+    if args.all_active:
+        parser.error("--all-active není podporováno pro ADLS zdroje.")
+    if not database_name:
+        parser.error("--database je povinný pro ADLS zdroj (SAP systém, např. qs4).")
+    if not schema_name:
+        parser.error("--schema je povinný pro ADLS zdroj (klient, např. c_300).")
+    if not object_list:
+        parser.error("--objects je povinný pro ADLS zdroj (např. 3LT_BUSINESS_PARTNER).")
 else:
     # Klasický SQL režim: teď vynutit požadavky (odložené z fáze parsování argů).
     if not args.all_active:
@@ -331,6 +359,17 @@ for group_db, group_schema, group_objects in groups:
             object_generator = g
         elif name == "ColumnGenerator":
             g = cls(**metadata_kwargs, df_objects=None)
+        elif name == "MetadataEnrichGenerator":
+            # Registry-only (čte/píše jen def.*) – žádný on-prem konektor,
+            # žádný dbt target. Prompt default, --no-interactive/non-TTY → report.
+            g = cls(
+                source_def    = source_def,
+                object_list   = group_objects,
+                database_name = group_db,
+                schema_name   = group_schema,
+                interactive   = not args.no_interactive,
+                forced_write_mode = args.write_mode,
+            )
         elif name == "BucketEnsureGenerator":
             # Interaktivní založení bucketu. Píše do def.BucketInfo (Fabric SQL), žádný
             # dbt target. V --all-active read-only (allow_create=False).
@@ -368,7 +407,7 @@ for group_db, group_schema, group_objects in groups:
         results.append((g, ok))
 
 
-# 6. Git commit + push – per target vybraný v --git, jen pokud generátory daného targetu uspěly
+# 5. Git commit + push – per target vybraný v --git, jen pokud generátory daného targetu uspěly
 if git_targets:
     from git.devops_client import commit_and_push
 
@@ -391,7 +430,7 @@ if git_targets:
         commit_and_push(target_configs[t], feature_branch, commit_msg)
 
 
-# 7. Závěrečný report
+# 6. Závěrečný report
 print("\n" + "=" * 60)
 print("VÝSLEDKY")
 print("=" * 60)

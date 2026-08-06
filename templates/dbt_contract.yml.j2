@@ -4,6 +4,11 @@
 {% set ns.pk_names = ns.pk_names + [col.name] %}
 {% endif %}
 {% endfor %}
+{# SCD2 tabulka drží víc verzí téhož přirozeného klíče – klíčem řádku je až
+   (přirozený klíč, valid_from). Stejně jako legacy DDL (pk_cols + Valid_From). #}
+{% if scd2 %}
+{% set ns.pk_names = ns.pk_names + ['valid_from'] %}
+{% endif %}
 {% set composite_pk = ns.pk_names | length > 1 %}
 models:
   - name: {{ model_name }}
@@ -41,3 +46,22 @@ models:
       - name: log_pipeline_id
         data_type: bigint
         description: "ID pipeline, která řádek naloadovala (přidává ingest do LH_Raw jako bigint). Musí sedět s model generátorem (LOG_PIPELINE_ID)."
+{% if scd2 %}
+{# Pořadí je závazné: SCD2 sloupce jdou na úplný konec tabulky v tomhle sledu
+   (konvence týmu, shodná s legacy SCD2_TAIL_COLUMNS). #}
+      - name: is_deleted
+        data_type: bit
+        constraints:
+          - type: not_null
+        description: "1 = verze vznikla mazáním ve zdroji (__operation_type = 'D'). Řádek se z bronze nemaže, drží se jako tombstone."
+      - name: valid_from
+        data_type: datetime2(6)
+        constraints:
+          - type: not_null
+        description: "Začátek platnosti verze = __timestamp CDC události. Součást klíče řádku."
+      - name: valid_to
+        data_type: datetime2(6)
+        constraints:
+          - type: not_null
+        description: "Konec platnosti verze = __timestamp následující změny, u otevřené verze sentinel 9999-12-31 23:59:59.999999."
+{% endif %}

@@ -2,6 +2,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
 
 from generators.base import BaseDbtGenerator, effective_is_primary_key
+from generators.dbt.model_generator import adjust_pk_for_write_mode
 from utils.naming import bronze_model_name, staging_bronze_dir
 
 TEMPLATES_DIR = Path(__file__).parent.parent.parent / "templates"
@@ -80,10 +81,28 @@ class DbtContractGenerator(BaseDbtGenerator):
                     "description": col.get("column_description") or "",
                 })
 
+            # SCD2 přidává do modelu tři sloupce navíc (is_deleted, valid_from, valid_to).
+            # Contract má `enforced: true`, takže je MUSÍ deklarovat – jinak dbt model
+            # odmítne na neshodě se smlouvou.
+            #
+            # Podmínka zrcadlí downgrade v model generátoru: bez efektivního PK spadne
+            # objekt na `full` šablonu, která SCD2 sloupce neemituje. Kdyby se tady
+            # downgrade neřešil, contract by je deklaroval a model ne → tvrdý pád.
+            write_mode = obj_dict.get("write_mode") or "full"
+            pk_cols    = [
+                col["custom_column_name"] or col["default_column_name"]
+                for _, col in cols_df.iterrows()
+                if effective_is_primary_key(col.get("custom_is_primary_key"),
+                                            col.get("default_is_primary_key"))
+            ]
+            scd2 = write_mode == "increment_scd2" and bool(
+                adjust_pk_for_write_mode(pk_cols, write_mode, cols_df))
+
             # Renderuj šablonu
             content = template.render(
                 model_name = model_name,
                 columns    = columns,
+                scd2       = scd2,
             )
 
             # Cílová složka

@@ -1,0 +1,49 @@
+-- ═══ AUTO-GENERATED — do not edit above this line ═══
+{{ config(
+    materialized='incremental',
+    incremental_strategy='merge',
+    unique_key=<< unique_key >>,
+    on_schema_change='append_new_columns',
+    delete_condition="DBT_INTERNAL_SOURCE.__operation_type = 'D'"
+) }}
+
+-- increment = aktuální stav per PK, BEZ historie (historii drží increment_scd2).
+-- Bere všechny log_pipeline_id novější než poslední zpracované – NE jen poslední běh
+-- (žádný raw_max INNER JOIN jako u zdroje 3), aby se nezahodil ingest, který proběhl
+-- mezi dvěma dbt runy. Uvnitř dávky dedup na poslední CDC událost per PK.
+-- Smazané záznamy: delete_condition výše pustí po MERGE ještě DELETE nad řádky, které
+-- v dávce přišly s __operation_type = 'D' (nativní feature dbt-fabric 1.10).
+
+WITH raw_data AS (
+    SELECT
+        << source_columns >>,
+        log_pipeline_id
+    FROM {{ source('<< source_name >>', '<< table_name >>') }}
+    {% if is_incremental() %}
+    WHERE log_pipeline_id > {{ get_max_log_pipeline_id() }}
+    {% endif %}
+),
+
+ranked AS (
+    SELECT r.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY << merge_key_columns >>
+            ORDER BY __timestamp DESC, __sequence_number DESC
+        ) AS __rn
+    FROM raw_data r
+),
+
+base AS (
+    SELECT << output_columns >>
+    FROM ranked
+    WHERE __rn = 1
+    {% if not is_incremental() %}
+    -- První běh staví tabulku přes CREATE TABLE AS – žádný MERGE, takže delete_condition
+    -- neproběhne a 'D' řádky by v bronze zůstaly ležet. Při inkrementálním běhu naopak
+    -- MUSÍ projít, protože jsou pro delete_condition jediným signálem.
+      AND (__operation_type IS NULL OR __operation_type <> 'D')
+    {% endif %}
+)
+-- ═══ CUSTOM CODE — edit below this line ═══
+
+SELECT * FROM base

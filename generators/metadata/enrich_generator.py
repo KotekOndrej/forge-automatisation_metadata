@@ -3,6 +3,7 @@ import sys
 from config import WRITE_MODES
 from generators.base import BaseDbtGenerator, effective_is_primary_key
 from fabric.connection import get_fabric_connection
+from fabric.source_definition import is_adls
 
 # Sentinel pro "Enter = beze změny" v promptech.
 UNCHANGED = object()
@@ -29,7 +30,7 @@ class MetadataEnrichGenerator(BaseDbtGenerator):
     """
 
     def __init__(self, source_def, object_list, database_name, schema_name,
-                 interactive: bool = True):
+                 interactive: bool = True, forced_write_mode: str = None):
         super().__init__(
             source_def    = source_def,
             object_list   = object_list,
@@ -41,7 +42,13 @@ class MetadataEnrichGenerator(BaseDbtGenerator):
         if interactive and not tty:
             print("  ℹ  stdin není TTY – enrich poběží v report režimu (bez promptů).")
         self.interactive = interactive and tty
+        self.forced_write_mode = forced_write_mode
         self._write_conn = None
+        # Zdroje řízené složkami (ADLS/Datasphere): watermark NENÍ sloupec ve zdroji.
+        # Ingest se řídí strukturou složek v ADLS a dbt model filtruje přes
+        # log_pipeline_id, takže increment_col ZÁMĚRNĚ zůstává NULL a hlásit ho jako
+        # chybějící by byl trvalý falešný poplach na každém objektu zdroje.
+        self._folder_driven = is_adls(source_def)
 
     def cleanup(self):
         super().cleanup()
@@ -78,13 +85,29 @@ class MetadataEnrichGenerator(BaseDbtGenerator):
             eff_names = {self._eff_name(c).lower() for c in cols}
             stale_inc = bool(inc) and inc.lower() not in eff_names
 
+            # --write-mode: explicitní nastavení přes Forge místo ručního UPDATE.
+            # Musí proběhnout PŘED kontrolou `needs`, jinak by u kompletního objektu
+            # (typicky ADLS s PK ze sidecaru) spadl do větve "ok" a nikdy se neaplikoval.
+            forced = None
+            if self.forced_write_mode:
+                current = obj_dict.get("write_mode") or "full"
+                if current != self.forced_write_mode:
+                    self._set_write_mode(int(obj_dict["object_id"]), self.forced_write_mode)
+                    print(f"  ✓ {obj_name}: write_mode {current} → {self.forced_write_mode}")
+                    obj_dict["write_mode"] = self.forced_write_mode
+                    forced = self.forced_write_mode
+                if self.forced_write_mode != "full" and not pk:
+                    print(f"  ⚠  {obj_name}: write_mode='{self.forced_write_mode}' bez efektivního "
+                          f"PK → dbt model se downgraduje na full. Doplň PK.")
+
             needs = {
                 "pk":              not pk,
-                "increment":       inc is None,
+                "increment":       self._increment_missing(inc),
                 "stale_increment": stale_inc,
             }
             if not any(needs.values()):
-                results[obj_name] = {"status": "ok", "pk": pk, "increment_col": inc,
+                results[obj_name] = {"status": "updated" if forced else "ok",
+                                     "pk": pk, "increment_col": inc,
                                      "write_mode": obj_dict.get("write_mode")}
                 continue
 
@@ -142,10 +165,16 @@ class MetadataEnrichGenerator(BaseDbtGenerator):
                     print(f"  │  ⚠  '{self._eff_name(c)}' je nullable – contract dostane "
                           f"not_null, ověř že zdroj NULLy negeneruje.")
 
-        inc_sel = self._ask_cols(
-            cols, "  │  Increment sloupec (číslo/název | Enter=beze změny | '-'=zrušit): ",
-            multi=False,
-        )
+        if self._folder_driven:
+            # Watermark není sloupec ve zdroji – ptát se na něj by uživatele navádělo
+            # k hodnotě, kterou stejně nikdo nečte.
+            print("  │  (increment sloupec se u zdroje řízeného složkami nezadává)")
+            inc_sel = UNCHANGED
+        else:
+            inc_sel = self._ask_cols(
+                cols, "  │  Increment sloupec (číslo/název | Enter=beze změny | '-'=zrušit): ",
+                multi=False,
+            )
 
         # Když uživatel vybral increment sloupec a objekt je 'full', nabídni
         # 'increment' jako default – Enter ho rovnou převezme.
@@ -252,6 +281,25 @@ class MetadataEnrichGenerator(BaseDbtGenerator):
             self._write_conn = get_fabric_connection(write=True)
         return self._write_conn
 
+    def _increment_missing(self, increment_col) -> bool:
+        """
+        Je chybějící `increment_col` nález? Jen u zdrojů, na které se ingest DOTAZUJE.
+
+        `increment_col` je predikát do dotazu na zdroj (`f_S4_plan` z něj staví
+        `AND <increment_col> >= '<last_modified>'`). U zdroje řízeného složkami se
+        žádný dotaz nekoná – ingest bere soubory podle struktury složek a dbt model
+        filtruje přes `log_pipeline_id`, nikdy přes sloupec ze zdroje. Prázdná hodnota
+        je tam tedy správný stav, ne nedodělek.
+        """
+        return increment_col is None and not self._folder_driven
+
+    def _set_write_mode(self, object_id: int, mode: str):
+        """Samostatný zápis write_mode pro --write-mode (mimo promptový _apply)."""
+        self._get_write_conn().cursor().execute(
+            "UPDATE [def].[ObjectDefinitions] SET write_mode = ? WHERE object_id = ?",
+            mode, object_id,
+        )
+
     def _apply(self, object_id, cols, pk_sel, inc_sel, mode):
         cursor = self._get_write_conn().cursor()
 
@@ -328,6 +376,7 @@ class MetadataEnrichGenerator(BaseDbtGenerator):
             print("  │  ⚠  chybí increment pravidlo – doplnění:")
             print(f"  │     UPDATE [def].[ObjectDefinitions] SET increment_col = '<sloupec>',")
             print(f"  │            write_mode = 'increment' WHERE object_id = {oid};")
+            print(f"  │     (nebo přes Forge: --generators enrich --write-mode increment)")
         if needs["stale_increment"]:
             print(f"  │  ⚠  increment_col='{obj.get('increment_col')}' neodpovídá žádnému "
                   f"efektivnímu sloupci (přejmenováno/smazáno ve zdroji?)")
