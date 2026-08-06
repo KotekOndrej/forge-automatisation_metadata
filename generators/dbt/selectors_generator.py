@@ -15,6 +15,21 @@ HEADER = (
 )
 
 
+def build_selector_description(label: str | None, bucket_code: str | None) -> str:
+    """Popis selektoru z `def.BucketInfo`: '<label> (<code>)'.
+
+    Vytaženo ven kvůli testovatelnosti bez DB. Dřív se to skládalo inline jako
+    f"{label} ({code})".strip(" ()"), jenže `strip` bere znaky z OBOU konců, takže
+    u vyplněných obou polí ukousl i tu koncovou závorku ('qs4_c_300 (S7_QS4_C_300').
+    Ošetřit chybějící label jde přímo podmínkou, není na to potřeba strip.
+    """
+    label = (label or "").strip()
+    code  = (bucket_code or "").strip()
+    if label and code:
+        return f"{label} ({code})"
+    return label or code
+
+
 class DbtBronzeSelectorsGenerator(BaseDbtGenerator):
     """
     Generuje selectors.yml v rootu fabric-dbt-bronze.
@@ -74,9 +89,7 @@ class DbtBronzeSelectorsGenerator(BaseDbtGenerator):
         selectors = []
         for b in sorted(buckets.values(), key=lambda x: x["bucket_id"]):
             models = sorted(set(b["models"]))
-            description = b["label"] or ""
-            if b["bucket_code"]:
-                description = f"{description} ({b['bucket_code']})".strip(" ()")
+            description = build_selector_description(b["label"], b["bucket_code"])
 
             selectors.append({
                 "name":        f"bucket_{b['bucket_id']}",
